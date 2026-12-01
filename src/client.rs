@@ -280,7 +280,7 @@ impl ButtrBaseClient {
         )
     }
 
-    /// Like [`new`] but overrides the base URL — useful for self-hosted
+    /// Like [`Self::new`] but overrides the base URL — useful for self-hosted
     /// deployments and integration tests.
     pub fn with_base_url(
         client_id: impl Into<String>,
@@ -695,7 +695,7 @@ impl ButtrBaseClient {
     ///   `app_uuid`'s own string form, making a collision with a real
     ///   registered app name vanishingly unlikely and forcing the
     ///   (correct) uuid-fallback branch.
-    /// - `app_id`: see [`Self::APP_ID_UNKNOWN`] — policy-only, traced safe.
+    /// - `app_id`: see `Self::APP_ID_UNKNOWN` — policy-only, traced safe.
     /// - `org_name`: `resolve_otp_user` never receives `org_name` — the org
     ///   lookup is 100% `org_uuid`-keyed. `org_name` is only ever embedded
     ///   as a display claim in the minted JWT via `sign_access_token`/
@@ -1721,7 +1721,7 @@ impl ButtrBaseClient {
     /// Best-effort least-privilege multi-JTI revoke for one user's sessions.
     ///
     /// **API gap:** ButtrBase has no admin bulk-per-user revoke route. This
-    /// helper issues **one** [`revoke_jti`] call per entry in `jtis`. Returns
+    /// helper issues **one** [`Self::revoke_jti`] call per entry in `jtis`. Returns
     /// `(ok_count, err_count)`. Callers that need fail-open deprovision
     /// should ignore individual errors after local blacklist has landed.
     ///
@@ -1749,6 +1749,325 @@ impl ButtrBaseClient {
             }
         }
         Ok((ok, err))
+    }
+
+    // ── Passkeys (WebAuthn) ───────────────────────────────────────────────
+
+    /// Begin WebAuthn passkey registration for the authenticated user.
+    ///
+    /// Calls `POST /api/passkeys/register/begin` with the caller's bearer token.
+    /// When `app_uuid` is `None`, falls back to the client's configured
+    /// [`Self::app_uuid`] (if set via [`Self::with_app_uuid`]).
+    ///
+    /// ```rust,ignore
+    /// let begin = bb.passkey_register_begin(&user_bearer, None).await?;
+    /// // Hand `begin.challenge` to `navigator.credentials.create(...)`, then
+    /// // pass `begin.registration_state` and the browser credential to
+    /// // `passkey_register_complete`.
+    /// ```
+    pub async fn passkey_register_begin(
+        &self,
+        bearer: &str,
+        app_uuid: Option<Uuid>,
+    ) -> Result<PasskeyRegistrationChallenge, Error> {
+        let resolved_app_uuid = app_uuid.or(self.app_uuid);
+        let body = match resolved_app_uuid {
+            Some(id) => serde_json::json!({ "app_uuid": id }),
+            None => serde_json::json!({}),
+        };
+        let resp: DataWrapper<PasskeyRegistrationChallenge> = self
+            .send(
+                self.user_request(Method::POST, "/api/passkeys/register/begin", bearer)
+                    .json(&body),
+            )
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Complete WebAuthn passkey registration for the authenticated user.
+    ///
+    /// Calls `POST /api/passkeys/register/complete` with the caller's bearer
+    /// token and the browser's `RegisterPublicKeyCredential` paired with the
+    /// opaque `registration_state` from [`Self::passkey_register_begin`].
+    ///
+    /// ```rust,ignore
+    /// let req = PasskeyRegistrationComplete::new(begin.registration_state, credential)
+    ///     .with_nickname("MacBook Touch ID");
+    /// let result = bb.passkey_register_complete(&user_bearer, &req).await?;
+    /// ```
+    pub async fn passkey_register_complete(
+        &self,
+        bearer: &str,
+        req: &PasskeyRegistrationComplete,
+    ) -> Result<PasskeyRegistrationResult, Error> {
+        let resp: DataWrapper<PasskeyRegistrationResult> = self
+            .send(
+                self.user_request(Method::POST, "/api/passkeys/register/complete", bearer)
+                    .json(req),
+            )
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Start passkey-first account signup by issuing a WebAuthn creation
+    /// challenge alongside a short-lived `signup_token`.
+    ///
+    /// Calls `POST /api/auth/passkey-signup/challenge`. Pass the resulting
+    /// `signup_token`, `registration_state`, and browser credential to account
+    /// finalization.
+    ///
+    /// ```rust,ignore
+    /// let challenge = bb.passkey_signup_challenge("alice@example.com", app_uuid).await?;
+    /// ```
+    pub async fn passkey_signup_challenge(
+        &self,
+        email: &str,
+        app_uuid: Uuid,
+    ) -> Result<PasskeySignupChallengeResponse, Error> {
+        let body = serde_json::json!({
+            "email": email,
+            "app_uuid": app_uuid,
+        });
+        let resp: DataWrapper<PasskeySignupChallengeResponse> = self
+            .send(
+                self.app_request(Method::POST, "/api/auth/passkey-signup/challenge")
+                    .json(&body),
+            )
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Begin WebAuthn passkey authentication (sign-in).
+    ///
+    /// Calls `POST /api/passkeys/authenticate/begin` with optional `app_uuid`
+    /// and `email` query parameters (`None` parameters are omitted). When
+    /// `app_uuid` is `None`, falls back to the client's configured
+    /// [`Self::app_uuid`].
+    ///
+    /// ```rust,ignore
+    /// let challenge = bb.passkey_auth_begin(Some("alice@example.com"), None).await?;
+    /// // Hand `challenge.challenge` to `navigator.credentials.get(...)`, then
+    /// // submit the assertion via `passkey_auth_complete`.
+    /// ```
+    pub async fn passkey_auth_begin(
+        &self,
+        email: Option<&str>,
+        app_uuid: Option<Uuid>,
+    ) -> Result<PasskeyAuthChallenge, Error> {
+        let mut params: Vec<String> = Vec::new();
+        if let Some(id) = app_uuid.or(self.app_uuid) {
+            params.push(format!("app_uuid={}", id));
+        }
+        if let Some(email) = email {
+            params.push(format!("email={}", urlencoding::encode(email)));
+        }
+        let path = if params.is_empty() {
+            "/api/passkeys/authenticate/begin".to_string()
+        } else {
+            format!("/api/passkeys/authenticate/begin?{}", params.join("&"))
+        };
+        let resp: DataWrapper<PasskeyAuthChallenge> = self
+            .send(self.app_request(Method::POST, &path))
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Complete WebAuthn passkey authentication and exchange the signed
+    /// assertion for session tokens.
+    ///
+    /// Calls `POST /api/passkeys/authenticate/complete` and deserializes the
+    /// direct JSON [`PasskeyAuthResult`] payload.
+    ///
+    /// ```rust,ignore
+    /// let auth = bb.passkey_auth_complete(&PasskeyAuthComplete {
+    ///     auth_state: challenge.auth_state,
+    ///     credential,
+    /// }).await?;
+    /// ```
+    pub async fn passkey_auth_complete(
+        &self,
+        req: &PasskeyAuthComplete,
+    ) -> Result<PasskeyAuthResult, Error> {
+        self.send(
+            self.app_request(Method::POST, "/api/passkeys/authenticate/complete")
+                .json(req),
+        )
+        .await
+    }
+
+    /// List all passkeys enrolled for the authenticated user.
+    ///
+    /// Calls `GET /api/v1/me/passkeys` with the caller's bearer token.
+    ///
+    /// ```rust,ignore
+    /// let passkeys = bb.list_my_passkeys(&user_bearer).await?;
+    /// ```
+    pub async fn list_my_passkeys(&self, bearer: &str) -> Result<Vec<PasskeyListItem>, Error> {
+        self.send(self.user_request(Method::GET, "/api/v1/me/passkeys", bearer))
+            .await
+    }
+
+    /// Update the human-readable nickname of one of the authenticated user's
+    /// enrolled passkeys.
+    ///
+    /// Calls `PATCH /api/v1/me/passkeys/{credential_uuid}` with body
+    /// `{"nickname": nickname}` and returns the updated [`PasskeyListItem`].
+    ///
+    /// ```rust,ignore
+    /// let updated = bb.rename_my_passkey(&user_bearer, credential_uuid, "Work YubiKey").await?;
+    /// ```
+    pub async fn rename_my_passkey(
+        &self,
+        bearer: &str,
+        credential_uuid: Uuid,
+        nickname: &str,
+    ) -> Result<PasskeyListItem, Error> {
+        let body = serde_json::json!({ "nickname": nickname });
+        self.send(
+            self.user_request(
+                Method::PATCH,
+                &format!("/api/v1/me/passkeys/{}", credential_uuid),
+                bearer,
+            )
+            .json(&body),
+        )
+        .await
+    }
+
+    /// Revoke (delete) one of the authenticated user's enrolled passkeys.
+    ///
+    /// Calls `DELETE /api/v1/me/passkeys/{credential_uuid}` with the caller's
+    /// bearer token.
+    ///
+    /// ```rust,ignore
+    /// bb.delete_my_passkey(&user_bearer, credential_uuid).await?;
+    /// ```
+    pub async fn delete_my_passkey(
+        &self,
+        bearer: &str,
+        credential_uuid: Uuid,
+    ) -> Result<(), Error> {
+        self.send_empty(self.user_request(
+            Method::DELETE,
+            &format!("/api/v1/me/passkeys/{}", credential_uuid),
+            bearer,
+        ))
+        .await
+    }
+
+    // ── WebAuthn Relying-Party Config (admin) ─────────────────────────────
+
+    /// Fetch the per-app WebAuthn relying-party (`rp_id`, `rp_origins`)
+    /// configuration. Requires an admin bearer token.
+    ///
+    /// Calls `GET /api/v1/apps/{app_uuid}/rp-config`.
+    ///
+    /// ```rust,ignore
+    /// let cfg = bb.get_app_rp_config(&admin_bearer, app_uuid).await?;
+    /// ```
+    pub async fn get_app_rp_config(
+        &self,
+        bearer: &str,
+        app_uuid: Uuid,
+    ) -> Result<AppRpConfig, Error> {
+        self.send(self.user_request(
+            Method::GET,
+            &format!("/api/v1/apps/{}/rp-config", app_uuid),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Partially update the per-app WebAuthn relying-party configuration.
+    /// Requires an admin bearer token.
+    ///
+    /// Calls `PATCH /api/v1/apps/{app_uuid}/rp-config`. Only fields set to
+    /// `Some(...)` in `req` are modified.
+    ///
+    /// ```rust,ignore
+    /// let cfg = bb.update_app_rp_config(&admin_bearer, app_uuid, &UpdateAppRpConfig {
+    ///     rp_id: Some("app.example.com".into()),
+    ///     rp_origins: Some(vec!["https://app.example.com".into()]),
+    /// }).await?;
+    /// ```
+    pub async fn update_app_rp_config(
+        &self,
+        bearer: &str,
+        app_uuid: Uuid,
+        req: &UpdateAppRpConfig,
+    ) -> Result<AppRpConfig, Error> {
+        self.send(
+            self.user_request(
+                Method::PATCH,
+                &format!("/api/v1/apps/{}/rp-config", app_uuid),
+                bearer,
+            )
+            .json(req),
+        )
+        .await
+    }
+
+    // ── Finance Step-Up (WebAuthn passkey step-up) ────────────────────────
+
+    /// Begin a passkey-backed finance step-up ceremony (e.g. for authorizing
+    /// a high-value disbursement).
+    ///
+    /// Calls `POST /api/v1/finance/step-up/begin` with the caller's bearer
+    /// token. When `req.app_uuid` is `None`, falls back to the client's
+    /// configured [`Self::app_uuid`] (if set).
+    ///
+    /// ```rust,ignore
+    /// let challenge = bb.finance_step_up_begin(&user_bearer, &FinanceStepUpBegin {
+    ///     disbursement_id: Some("disb_01".into()),
+    ///     amount_minor: Some(250_000),
+    ///     app_uuid: None,
+    /// }).await?;
+    /// ```
+    pub async fn finance_step_up_begin(
+        &self,
+        bearer: &str,
+        req: &FinanceStepUpBegin,
+    ) -> Result<FinanceStepUpChallenge, Error> {
+        let body = if req.app_uuid.is_none() && self.app_uuid.is_some() {
+            let mut patched = req.clone();
+            patched.app_uuid = self.app_uuid;
+            std::borrow::Cow::Owned(patched)
+        } else {
+            std::borrow::Cow::Borrowed(req)
+        };
+        let resp: DataWrapper<FinanceStepUpChallenge> = self
+            .send(
+                self.user_request(Method::POST, "/api/v1/finance/step-up/begin", bearer)
+                    .json(body.as_ref()),
+            )
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Complete a passkey-backed finance step-up ceremony by submitting the
+    /// browser's signed WebAuthn assertion alongside `step_up_state`.
+    ///
+    /// Calls `POST /api/v1/finance/step-up/complete` with the caller's bearer
+    /// token and returns the verified [`FinanceStepUpResult`].
+    ///
+    /// ```rust,ignore
+    /// let res = bb.finance_step_up_complete(&user_bearer, &FinanceStepUpComplete {
+    ///     step_up_state: challenge.step_up_state,
+    ///     credential,
+    /// }).await?;
+    /// ```
+    pub async fn finance_step_up_complete(
+        &self,
+        bearer: &str,
+        req: &FinanceStepUpComplete,
+    ) -> Result<FinanceStepUpResult, Error> {
+        let resp: DataWrapper<FinanceStepUpResult> = self
+            .send(
+                self.user_request(Method::POST, "/api/v1/finance/step-up/complete", bearer)
+                    .json(req),
+            )
+            .await?;
+        Ok(resp.data)
     }
 }
 

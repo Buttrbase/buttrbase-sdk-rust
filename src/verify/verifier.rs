@@ -296,7 +296,7 @@ pub fn uuid_to_fp_element(id: Uuid, domain_tag: u64) -> u64 {
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FpClaimPolynomial {
-    /// Coefficients `[c_0, c_1, c_2, c_3]` of the monic degree-4 polynomial in $\mathbb{F}_p[x]$.
+    /// Coefficients `[c_0, c_1, c_2, c_3]` of the monic degree-4 polynomial in $\mathbb{F}_p\[x\]$.
     pub coeffs: [u64; 4],
     /// Canonical roots `[r_sub, r_org, r_app, r_exp]` in $\mathbb{F}_p$.
     pub roots: [u64; 4],

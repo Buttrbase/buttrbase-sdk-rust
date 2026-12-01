@@ -48,7 +48,13 @@ mod negotiator;
 // Convenience re-exports at the crate root.
 pub use client::ButtrBaseClient;
 pub use error::Error;
-pub use models::Environment;
+pub use models::{
+    AppRpConfig, Environment, FinanceStepUpBegin, FinanceStepUpChallenge, FinanceStepUpComplete,
+    FinanceStepUpResult, PasskeyAuthChallenge, PasskeyAuthComplete, PasskeyAuthResult,
+    PasskeyListItem, PasskeyRegistrationChallenge, PasskeyRegistrationComplete,
+    PasskeyRegistrationResult, PasskeySignupChallengeResponse, UpdateAppRpConfig,
+    UpdateAppRpConfigRequest,
+};
 pub use verify::{
     assert_app_uuid, verify_pts_claim_isolation, AuthContext, ClaimPollBatchSoa, Claims,
     FpClaimPolynomial, PtsClaimJudgment, Verifier, VerifierConfig, VerifyError,

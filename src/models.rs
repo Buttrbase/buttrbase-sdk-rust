@@ -913,14 +913,48 @@ pub struct AuditLogQuery {
     pub action_prefix: Option<String>,
 }
 
-// ── Passkeys (WebAuthn) ─────────────────────────────────────────────────────
+// ── Passkeys (WebAuthn), RP Config & Finance Step-Up ────────────────────────
 //
-// The backend wraps passkey responses in `{data: ...}`.
-// The SDK methods unwrap this for ergonomics.
+// Most passkey ceremony endpoints wrap their payload in `{data: ...}` (the
+// backend's `DataEnvelope<T>`). The SDK methods unwrap this for ergonomics.
+// Management endpoints (`GET/PATCH /api/v1/me/passkeys`, `GET/PATCH
+// /api/v1/apps/{app_uuid}/rp-config`) and `POST /api/passkeys/authenticate/complete`
+// return their JSON payload directly at the top level.
 //
 // The WebAuthn challenge / credential blobs are pass-through `serde_json::Value`
 // — we deliberately don't pull in `webauthn-rs` as a dep; consumers either
 // hand the JSON to a browser via WASM or to a native authenticator helper.
+
+fn default_bearer_token_type() -> String {
+    "Bearer".to_string()
+}
+
+/// Deserialize an optional timestamp represented as either Unix-epoch seconds
+/// (`i64`) or an RFC 3339 timestamp string (converted to Unix-epoch seconds).
+fn deserialize_optional_unix_ts<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TsValue {
+        Int(i64),
+        Str(String),
+    }
+
+    match Option::<TsValue>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(TsValue::Int(ts)) => Ok(Some(ts)),
+        Some(TsValue::Str(s)) => {
+            if let Ok(ts) = s.parse::<i64>() {
+                return Ok(Some(ts));
+            }
+            DateTime::parse_from_rfc3339(&s)
+                .map(|dt| Some(dt.timestamp()))
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct PasskeyRegistrationChallenge {
@@ -932,17 +966,70 @@ pub struct PasskeyRegistrationChallenge {
     pub registration_state: String,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PasskeyRegistrationComplete {
     pub registration_state: String,
     /// WebAuthn `RegisterPublicKeyCredential` produced by the browser.
     pub credential: serde_json::Value,
+    /// Optional application UUID to bind the credential to. When omitted, the
+    /// `app_uuid` sealed inside `registration_state` is authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_uuid: Option<Uuid>,
+    /// Optional human-readable label for the passkey (e.g. `"MacBook Pro"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+}
+
+impl PasskeyRegistrationComplete {
+    /// Construct a minimal registration completion payload with no optional
+    /// `app_uuid` or `nickname` overrides.
+    pub fn new(registration_state: impl Into<String>, credential: serde_json::Value) -> Self {
+        Self {
+            registration_state: registration_state.into(),
+            credential,
+            app_uuid: None,
+            nickname: None,
+        }
+    }
+
+    /// Attach an explicit `app_uuid` scope to this registration completion.
+    pub fn with_app_uuid(mut self, app_uuid: Uuid) -> Self {
+        self.app_uuid = Some(app_uuid);
+        self
+    }
+
+    /// Attach a human-readable nickname to the registered passkey.
+    pub fn with_nickname(mut self, nickname: impl Into<String>) -> Self {
+        self.nickname = Some(nickname.into());
+        self
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct PasskeyRegistrationResult {
     pub credential_id: String,
+    /// Stable UUID assigned to the stored passkey row, if returned by the server.
+    #[serde(default)]
+    pub credential_uuid: Option<Uuid>,
+    /// Stored human-readable nickname for the passkey, if set.
+    #[serde(default)]
+    pub nickname: Option<String>,
     pub message: String,
+}
+
+/// Response from `POST /api/auth/passkey-signup/challenge`.
+#[derive(Deserialize, Debug, Clone)]
+pub struct PasskeySignupChallengeResponse {
+    /// WebAuthn `CreationChallengeResponse`. Pass `challenge.publicKey` to
+    /// `navigator.credentials.create({publicKey: ...})` in the browser.
+    pub challenge: serde_json::Value,
+    /// Short-lived JWT carrying the freshly minted `user_uuid` + `email`.
+    /// Pass back to [`super::client::ButtrBaseClient::finalize_registration`]
+    /// as `signup_token`.
+    pub signup_token: String,
+    /// Opaque server-signed registration state blob to round-trip alongside
+    /// the browser's passkey attestation credential.
+    pub registration_state: String,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -953,14 +1040,37 @@ pub struct PasskeyAuthChallenge {
     pub auth_state: String,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PasskeyAuthComplete {
     pub auth_state: String,
     /// WebAuthn `PublicKeyCredential` produced by the browser.
     pub credential: serde_json::Value,
 }
 
-/// A single row returned by `GET /api/v1/me/passkeys`.
+/// Session tokens and identity returned by `POST /api/passkeys/authenticate/complete`.
+#[derive(Deserialize, Debug, Clone)]
+pub struct PasskeyAuthResult {
+    /// Short-lived access JWT — use as `Authorization: Bearer <access_token>`.
+    #[serde(alias = "token")]
+    pub access_token: String,
+    /// Long-lived refresh token for session renewal.
+    #[serde(default)]
+    pub refresh_token: String,
+    /// OAuth2 token type (typically `"Bearer"`).
+    #[serde(default = "default_bearer_token_type")]
+    pub token_type: String,
+    /// Access-token lifetime in seconds.
+    #[serde(default)]
+    pub expires_in: i64,
+    /// Authenticated user's UUID.
+    pub user_uuid: Uuid,
+    /// Optional server session UUID when returned by the backend.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+}
+
+/// A single row returned by `GET /api/v1/me/passkeys` and
+/// `PATCH /api/v1/me/passkeys/{credential_uuid}`.
 ///
 /// `credential_id_prefix` is the first 12 characters of the WebAuthn
 /// credential ID — enough to disambiguate in a dashboard table without
@@ -994,14 +1104,150 @@ pub struct AppRpConfig {
 ///
 /// Fields default to `None` (omitted) — only the fields you set are updated.
 /// To explicitly *clear* `rp_id` (revert to env fallback) the backend
-/// accepts `{"rp_id": null}`; this SDK does not currently expose that —
-/// drop to the raw [`Client::request`] for that one-off if needed.
-#[derive(Serialize, Debug, Clone, Default)]
-pub struct UpdateAppRpConfigRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
+/// accepts `{"rp_id": null}`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct UpdateAppRpConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_origins: Option<Vec<String>>,
+}
+
+/// Backwards-compatible alias for [`UpdateAppRpConfig`].
+pub type UpdateAppRpConfigRequest = UpdateAppRpConfig;
+
+// ── Finance step-up (WebAuthn passkey step-up for high-risk finance actions) ─
+
+/// Request body for `POST /api/v1/finance/step-up/begin`.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct FinanceStepUpBegin {
+    /// Optional disbursement identifier bound to the step-up ceremony.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disbursement_id: Option<String>,
+    /// Optional disbursement amount in minor currency units (e.g. cents)
+    /// bound to the step-up ceremony.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_minor: Option<i64>,
+    /// Optional application UUID. When `None`,
+    /// [`super::client::ButtrBaseClient::finance_step_up_begin`] falls back to
+    /// the client's configured `app_uuid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_uuid: Option<Uuid>,
+}
+
+/// Challenge returned by `POST /api/v1/finance/step-up/begin`.
+#[derive(Deserialize, Debug, Clone)]
+pub struct FinanceStepUpChallenge {
+    /// WebAuthn `RequestChallengeResponse`. Pass `challenge.publicKey` to
+    /// `navigator.credentials.get({publicKey: ...})` in the browser.
+    pub challenge: serde_json::Value,
+    /// Opaque server-signed step-up state blob; pass back unchanged to
+    /// [`super::client::ButtrBaseClient::finance_step_up_complete`].
+    pub step_up_state: String,
+    /// Optional challenge lifetime in seconds, if returned by the server.
+    #[serde(default)]
+    pub expires_in: Option<i64>,
+    /// Optional challenge expiry in Unix-epoch seconds (accepts integer epoch
+    /// seconds or RFC 3339 strings).
+    #[serde(default, deserialize_with = "deserialize_optional_unix_ts")]
+    pub expires_at: Option<i64>,
+    /// Optional disbursement identifier echoed by the server.
+    #[serde(default)]
+    pub disbursement_id: Option<String>,
+    /// Optional amount in minor units echoed by the server.
+    #[serde(default)]
+    pub amount_minor: Option<i64>,
+}
+
+/// Request body for `POST /api/v1/finance/step-up/complete`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FinanceStepUpComplete {
+    /// Opaque state blob returned by
+    /// [`super::client::ButtrBaseClient::finance_step_up_begin`].
+    pub step_up_state: String,
+    /// WebAuthn `PublicKeyCredential` assertion produced by the browser.
+    pub credential: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct FinanceStepUpResultWire {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    step_up_token: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_unix_ts")]
+    step_up_expires_at: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_optional_unix_ts")]
+    step_up_until: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_optional_unix_ts")]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+    #[serde(default)]
+    step_up_factor: Option<String>,
+    #[serde(default)]
+    factor: Option<String>,
+    #[serde(default)]
+    verified: Option<bool>,
+    #[serde(default)]
+    disbursement_id: Option<String>,
+    #[serde(default)]
+    amount_minor: Option<i64>,
+    #[serde(default)]
+    credential_uuid: Option<Uuid>,
+}
+
+/// Result returned by `POST /api/v1/finance/step-up/complete`.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(from = "FinanceStepUpResultWire")]
+pub struct FinanceStepUpResult {
+    /// Fresh short-lived step-up access token carrying verified step-up claims.
+    /// Populated from `access_token` or `step_up_token`.
+    pub access_token: String,
+    /// Step-up token string (populated from `step_up_token` or `access_token`).
+    pub step_up_token: Option<String>,
+    /// Unix-epoch seconds at which the step-up window closes (resolved from
+    /// `step_up_expires_at`, `step_up_until`, or `expires_at`).
+    pub step_up_expires_at: Option<i64>,
+    /// Step-up window lifetime in seconds, if returned.
+    pub expires_in: Option<i64>,
+    /// Step-up factor proven by the ceremony (e.g. `"passkey"`, `"mfa_2fa"`).
+    pub step_up_factor: Option<String>,
+    /// Whether the WebAuthn step-up assertion verified (defaults to `true` on 2xx).
+    pub verified: bool,
+    /// Disbursement identifier bound to this step-up ceremony, if present.
+    pub disbursement_id: Option<String>,
+    /// Amount in minor currency units bound to this step-up ceremony, if present.
+    pub amount_minor: Option<i64>,
+    /// Credential UUID used to complete the step-up assertion, if returned.
+    pub credential_uuid: Option<Uuid>,
+}
+
+impl From<FinanceStepUpResultWire> for FinanceStepUpResult {
+    fn from(w: FinanceStepUpResultWire) -> Self {
+        let access_token = w
+            .access_token
+            .clone()
+            .or_else(|| w.step_up_token.clone())
+            .unwrap_or_default();
+        let step_up_token = w.step_up_token.or(w.access_token);
+        let step_up_expires_at = w
+            .step_up_expires_at
+            .or(w.step_up_until)
+            .or(w.expires_at);
+        let step_up_factor = w.step_up_factor.or(w.factor);
+        Self {
+            access_token,
+            step_up_token,
+            step_up_expires_at,
+            expires_in: w.expires_in,
+            step_up_factor,
+            verified: w.verified.unwrap_or(true),
+            disbursement_id: w.disbursement_id,
+            amount_minor: w.amount_minor,
+            credential_uuid: w.credential_uuid,
+        }
+    }
 }
 
 // ── Backwards compatibility / Legacy structures ──────────────────────────────
