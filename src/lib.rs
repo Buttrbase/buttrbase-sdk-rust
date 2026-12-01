@@ -53,3 +53,55 @@ pub use verify::{
     assert_app_uuid, verify_pts_claim_isolation, AuthContext, ClaimPollBatchSoa, Claims,
     FpClaimPolynomial, PtsClaimJudgment, Verifier, VerifierConfig, VerifyError,
 };
+
+/// Installs the process-wide rustls `CryptoProvider` once when the default
+/// `tls-pq` feature is enabled.
+///
+/// Uses `aws_lc_rs::default_provider()` with `prefer-post-quantum` so outbound
+/// HTTPS connections (API calls and JWKS fetches) advertise `X25519MLKEM768`
+/// first with classical `X25519` fallback.
+///
+/// Idempotent: if the host application already installed a provider before
+/// constructing `ButtrBaseClient` or `Verifier`, the host provider wins.
+pub(crate) fn install_crypto_provider() {
+    #[cfg(feature = "tls-pq")]
+    {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        });
+    }
+}
+
+#[cfg(all(test, feature = "tls-pq"))]
+mod pq_tls_tests {
+    #[test]
+    fn outbound_tls_provider_prefers_x25519mlkem768() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "expected X25519MLKEM768 as highest-priority TLS key exchange group"
+        );
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|g| g.name() == rustls::NamedGroup::X25519),
+            "expected classical X25519 fallback group"
+        );
+    }
+
+    #[test]
+    fn install_crypto_provider_is_idempotent_and_prefers_pq() {
+        crate::install_crypto_provider();
+        crate::install_crypto_provider();
+        let installed = rustls::crypto::CryptoProvider::get_default()
+            .expect("process default rustls CryptoProvider should be installed");
+        assert_eq!(
+            installed.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+}
