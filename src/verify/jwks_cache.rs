@@ -35,6 +35,7 @@ impl JwksCache {
     }
 
     async fn fetch(&self, url: &str) -> Result<(), VerifyError> {
+        crate::install_crypto_provider();
         let resp = reqwest::Client::new()
             .get(url)
             .timeout(Duration::from_secs(5))

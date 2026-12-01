@@ -298,6 +298,7 @@ impl ButtrBaseClient {
         environment: Environment,
         base_url: String,
     ) -> Self {
+        crate::install_crypto_provider();
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
