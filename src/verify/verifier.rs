@@ -2,13 +2,59 @@
 //! via Arc/Clone to every handler, call `verify_bearer` from each
 //! authenticated endpoint.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fips204::ml_dsa_65;
+use fips204::traits::Verifier as _;
 use http::HeaderMap;
-use jsonwebtoken::{decode, decode_header, Algorithm, Validation};
+use jsonwebtoken::{decode, Algorithm, Validation};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use super::error::VerifyError;
-use super::jwks_cache::JwksCache;
+use super::jwks_cache::{CachedJwk, JwksCache, ALG_ML_DSA_65, ALG_RS256};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllowedAlg {
+    Rs256,
+    MlDsa65,
+}
+
+#[derive(Deserialize)]
+struct RawJwsHeader {
+    #[serde(default)]
+    alg: Option<String>,
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AudClaim {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl AudClaim {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::Single(s) => s == expected,
+            Self::Multiple(list) => list.iter().any(|s| s == expected),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RegisteredClaims {
+    #[serde(default)]
+    iss: Option<String>,
+    #[serde(default)]
+    aud: Option<AudClaim>,
+    exp: u64,
+    #[serde(default)]
+    nbf: Option<u64>,
+}
 
 /// JWKS URL + issuer + optional audience. Public discovery URLs — nothing
 /// secret. Set at boot from env.
@@ -153,13 +199,39 @@ impl Verifier {
         self.expected_app_uuid
     }
 
-    /// Verify a bare token string. Returns full claims.
+    /// Verify a bare token string (`RS256` or FIPS 204 `ML-DSA-65`). Returns full claims.
     pub async fn verify(&self, token: &str) -> Result<Claims, VerifyError> {
-        let header = decode_header(token).map_err(|e| VerifyError::BadHeader(e.to_string()))?;
-        let kid = header.kid.ok_or(VerifyError::MissingKid)?;
-        if header.alg != Algorithm::RS256 {
-            return Err(VerifyError::InvalidToken("InvalidAlgorithm".to_string()));
+        let mut parts = token.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(VerifyError::BadHeader(
+                "malformed JWT: expected 3 segments".to_string(),
+            ));
+        };
+        if header_b64.is_empty() || payload_b64.is_empty() || sig_b64.is_empty() {
+            return Err(VerifyError::BadHeader(
+                "malformed JWT: empty segment".to_string(),
+            ));
         }
+
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|e| VerifyError::BadHeader(e.to_string()))?;
+        let header: RawJwsHeader = serde_json::from_slice(&header_bytes)
+            .map_err(|e| VerifyError::BadHeader(e.to_string()))?;
+
+        // Strict algorithm allowlist: ONLY `RS256` and FIPS 204 `ML-DSA-65`.
+        // Rejects `HS256`, `none`, missing `alg`, and any other algorithm.
+        let alg = match header.alg.as_deref() {
+            Some(ALG_RS256) => AllowedAlg::Rs256,
+            Some(ALG_ML_DSA_65) => AllowedAlg::MlDsa65,
+            _ => return Err(VerifyError::InvalidToken("InvalidAlgorithm".to_string())),
+        };
+        let kid = header
+            .kid
+            .filter(|k| !k.is_empty())
+            .ok_or(VerifyError::MissingKid)?;
 
         // First try with the cached set (fetches if empty / stale).
         self.jwks
@@ -177,28 +249,100 @@ impl Verifier {
             }
         };
 
-        let mut validation = Validation::new(Algorithm::RS256);
-        match &self.config.audience {
-            Some(aud) => validation.set_audience(&[aud]),
-            // No fixed audience to pin → don't reject on `aud`. Identity is
-            // established by the issuer + signature + the `org`/`sub` claims.
-            None => validation.validate_aud = false,
-        }
-        validation.set_issuer(&[&self.config.issuer]);
-        // Hardening: reject not-before and allow small clock skew (60s).
-        validation.validate_nbf = true;
-        validation.leeway = 60; // seconds
+        let claims = match (alg, key) {
+            (AllowedAlg::Rs256, CachedJwk::Rsa(decoding_key)) => {
+                let mut validation = Validation::new(Algorithm::RS256);
+                match &self.config.audience {
+                    Some(aud) => validation.set_audience(&[aud]),
+                    // No fixed audience to pin → don't reject on `aud`. Identity is
+                    // established by the issuer + signature + the `org`/`sub` claims.
+                    None => validation.validate_aud = false,
+                }
+                validation.set_issuer(&[&self.config.issuer]);
+                // Hardening: reject not-before and allow small clock skew (60s).
+                validation.validate_nbf = true;
+                validation.leeway = 60; // seconds
 
-        let data = decode::<Claims>(token, &key, &validation)
-            .map_err(|e| VerifyError::InvalidToken(e.to_string()))?;
+                let data = decode::<Claims>(token, &decoding_key, &validation)
+                    .map_err(|e| VerifyError::InvalidToken(e.to_string()))?;
+                data.claims
+            }
+            (AllowedAlg::MlDsa65, CachedJwk::MlDsa65(verifying_key)) => {
+                self.verify_mldsa65_segments(header_b64, payload_b64, sig_b64, &verifying_key)?
+            }
+            // Strict cross-algorithm key-confusion defense: never allow an RS256
+            // token to verify against an ML-DSA-65 JWK or vice versa.
+            (AllowedAlg::Rs256, CachedJwk::MlDsa65(_))
+            | (AllowedAlg::MlDsa65, CachedJwk::Rsa(_)) => {
+                return Err(VerifyError::InvalidToken(
+                    "InvalidAlgorithm: token alg does not match JWK key type".to_string(),
+                ));
+            }
+        };
 
         // Signature, issuer, expiry and nbf are all validated above. This is the
         // separate question they cannot answer: was the token minted for *this*
         // app? The issuer and JWKS are platform-wide, so a cryptographically
         // valid token for another product passes every check above.
-        verify_pts_claim_isolation(&data.claims, self.expected_app_uuid)?;
+        verify_pts_claim_isolation(&claims, self.expected_app_uuid)?;
 
-        Ok(data.claims)
+        Ok(claims)
+    }
+
+    fn verify_mldsa65_segments(
+        &self,
+        header_b64: &str,
+        payload_b64: &str,
+        sig_b64: &str,
+        verifying_key: &ml_dsa_65::PublicKey,
+    ) -> Result<Claims, VerifyError> {
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| VerifyError::InvalidToken("InvalidSignature".to_string()))?;
+        let sig_arr: [u8; ml_dsa_65::SIG_LEN] = sig_bytes
+            .try_into()
+            .map_err(|_| VerifyError::InvalidToken("InvalidSignature".to_string()))?;
+
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        if !verifying_key.verify(signing_input.as_bytes(), &sig_arr, &[]) {
+            return Err(VerifyError::InvalidToken("InvalidSignature".to_string()));
+        }
+
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|e| VerifyError::InvalidToken(format!("invalid payload base64url: {e}")))?;
+
+        let reg: RegisteredClaims = serde_json::from_slice(&payload_bytes)
+            .map_err(|e| VerifyError::InvalidToken(format!("invalid registered claims: {e}")))?;
+
+        if reg.iss.as_deref() != Some(self.config.issuer.as_str()) {
+            return Err(VerifyError::InvalidToken("InvalidIssuer".to_string()));
+        }
+
+        if let Some(expected_aud) = &self.config.audience {
+            match &reg.aud {
+                Some(aud) if aud.contains(expected_aud) => {}
+                _ => return Err(VerifyError::InvalidToken("InvalidAudience".to_string())),
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        const LEEWAY_SECS: u64 = 60;
+
+        if now >= reg.exp.saturating_add(LEEWAY_SECS) {
+            return Err(VerifyError::InvalidToken("ExpiredSignature".to_string()));
+        }
+        if let Some(nbf) = reg.nbf {
+            if now.saturating_add(LEEWAY_SECS) < nbf {
+                return Err(VerifyError::InvalidToken("ImmatureSignature".to_string()));
+            }
+        }
+
+        serde_json::from_slice::<Claims>(&payload_bytes)
+            .map_err(|e| VerifyError::InvalidToken(format!("invalid claims payload: {e}")))
     }
 
     /// Pull a `Bearer <token>` out of the headers, verify it, return
