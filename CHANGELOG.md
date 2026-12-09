@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — HumChat Connect bilateral org connections
+
+- Models: `OrgConnectionStatus`, `ConnectHandshakePolicy`, `MonitorPrivacyCeiling`, `ExternalChatPolicy`, `OrgConnection`, `OrgConnectionList`, `OrgConnectPolicy`, `InviteOrgConnectionRequest`, `UpdateOrgConnectPolicyRequest`, `ConnectedMemberVerification`, `ConnectTargetResolution`.
+- `ButtrBaseClient` methods (user bearer, `/api/v1/...`, top-level JSON): `invite_org_connection`, `accept_org_connection`, `revoke_org_connection`, `list_org_connections`, `get_org_connect_policy`, `update_org_connect_policy`, `verify_connected_member`, `resolve_connect_target`.
+- API errors of the form `{"error":"<string>"}` (backend `AppError`) now surface as `Error::Api` instead of `Error::Unexpected`. Nested `{error:{message,code}}` and top-level `{message}` are unchanged.
+- A negative `verify_connected_member` result and a `GuestFallback` target resolution omit org and user identity. These calls do not expose internal-only rooms.
+
 ## 0.8.1 — Admin session revoke methods
 
 - **`revoke_jti(bearer, jti, ttl_seconds)`** → `POST /api/admin/sessions/revoke`

@@ -275,10 +275,19 @@ pub struct Invoice {
 
 // ── Error response shapes ─────────────────────────────────────────────────
 
+/// `error` is either a string (`{"error":"connection not found"}`, the
+/// backend `AppError` shape) or an object (`{"error":{"message","code"}}`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ApiErrorValue {
+    Detail(ApiErrorDetail),
+    Message(String),
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ApiErrorBody {
     #[serde(default)]
-    pub error: Option<ApiErrorDetail>,
+    pub error: Option<ApiErrorValue>,
     #[serde(default)]
     pub message: Option<String>,
 }
@@ -1231,10 +1240,7 @@ impl From<FinanceStepUpResultWire> for FinanceStepUpResult {
             .or_else(|| w.step_up_token.clone())
             .unwrap_or_default();
         let step_up_token = w.step_up_token.or(w.access_token);
-        let step_up_expires_at = w
-            .step_up_expires_at
-            .or(w.step_up_until)
-            .or(w.expires_at);
+        let step_up_expires_at = w.step_up_expires_at.or(w.step_up_until).or(w.expires_at);
         let step_up_factor = w.step_up_factor.or(w.factor);
         Self {
             access_token,
@@ -1248,6 +1254,277 @@ impl From<FinanceStepUpResultWire> for FinanceStepUpResult {
             credential_uuid: w.credential_uuid,
         }
     }
+}
+
+// ── HumChat Connect: bilateral org connections ───────────────────────────────
+//
+// Wire contract matches the org-connections API (`/api/v1/orgs/{org}/...` and
+// `/api/v1/connect/resolve-target`). These types carry link governance only.
+// They do not describe internal rooms, breakout chats, or synthesis, and a
+// negative membership or guest-fallback answer omits user identity.
+
+/// Lifecycle of a bilateral HumChat Connect link between two organisations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgConnectionStatus {
+    /// Invite sent; the target organisation has not accepted.
+    Pending,
+    /// Both organisations have an active link.
+    Active,
+    /// Either organisation revoked the link. Access stops immediately.
+    Revoked,
+    /// The target organisation declined the invite.
+    Declined,
+}
+
+impl OrgConnectionStatus {
+    /// API wire value: `pending`, `active`, `revoked`, or `declined`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+/// Who may open a HumChat Connect invite for the initiator organisation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectHandshakePolicy {
+    /// Only organisation admins may invite another org.
+    AdminsOnly,
+    /// Members may request a link; an admin of the target org still accepts.
+    MemberRequest,
+    /// Auto-activate when the initiator's domain is on the target allowlist.
+    Open,
+}
+
+impl ConnectHandshakePolicy {
+    /// API wire value: `admins_only`, `member_request`, or `open`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AdminsOnly => "admins_only",
+            Self::MemberRequest => "member_request",
+            Self::Open => "open",
+        }
+    }
+}
+
+/// How much of an external room remains after the live session.
+///
+/// This governs the shared Connect channel only. It does not grant access to
+/// the other organisation's internal rooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalChatPolicy {
+    /// The shared channel is kept after the session ends.
+    ConnectPersistent,
+    /// A read-only archive of the shared channel is kept. New posts stop.
+    ReadonlyArchive,
+    /// Nothing from the shared channel is retained after the live session.
+    SessionOnly,
+}
+
+impl ExternalChatPolicy {
+    /// API wire value: `connect_persistent`, `readonly_archive`, or `session_only`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectPersistent => "connect_persistent",
+            Self::ReadonlyArchive => "readonly_archive",
+            Self::SessionOnly => "session_only",
+        }
+    }
+}
+
+/// Monitor Wall ceiling for external observers of a Connect channel.
+///
+/// The server may apply a stricter effective ceiling than the value stored on
+/// a link. It never loosens one. This ceiling does not expose internal-only
+/// rooms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorPrivacyCeiling {
+    /// External monitors see a presence pulse only, not channel content.
+    PulseOnly,
+    /// Listening is allowed and a visible badge shows that monitoring.
+    ListenWithBadge,
+    /// No silent listen. An observer must knock first.
+    KnockOnly,
+}
+
+impl MonitorPrivacyCeiling {
+    /// API wire value: `pulse_only`, `listen_with_badge`, or `knock_only`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PulseOnly => "pulse_only",
+            Self::ListenWithBadge => "listen_with_badge",
+            Self::KnockOnly => "knock_only",
+        }
+    }
+}
+
+/// Bilateral link returned by invite, accept, and revoke.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgConnection {
+    pub connection_id: Uuid,
+    pub initiator_org_uuid: Uuid,
+    pub target_org_uuid: Uuid,
+    pub target_domain: String,
+    pub status: OrgConnectionStatus,
+    pub handshake_policy: ConnectHandshakePolicy,
+    pub default_external_chat_policy: ExternalChatPolicy,
+    pub dlp_watermarked: bool,
+    /// When true, relay memory for this link stays isolated from each org's
+    /// internal memory. The SDK does not read or merge that memory.
+    pub relay_memory_isolated: bool,
+    pub invited_by_user_uuid: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by_user_uuid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by_user_uuid: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One counterparty row in `GET /api/v1/orgs/{org_uuid}/connections`.
+///
+/// `org_uuid` / `org_name` / `verified_domain` describe the other organisation
+/// on the link, not an individual user. Governance flags are the effective
+/// values (they may be stricter than the snapshot stored on the row).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgConnectionListItem {
+    pub connection_id: Uuid,
+    pub org_uuid: Uuid,
+    pub org_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_domain: Option<String>,
+    pub status: OrgConnectionStatus,
+    pub dlp_watermarked: bool,
+    pub relay_memory_isolated: bool,
+    pub default_external_chat_policy: ExternalChatPolicy,
+    pub monitor_privacy_ceiling: MonitorPrivacyCeiling,
+}
+
+/// Active, pending, and recently revoked links visible to one organisation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OrgConnectionList {
+    #[serde(default)]
+    pub active: Vec<OrgConnectionListItem>,
+    #[serde(default)]
+    pub pending_incoming: Vec<OrgConnectionListItem>,
+    #[serde(default)]
+    pub pending_outgoing: Vec<OrgConnectionListItem>,
+    #[serde(default)]
+    pub recently_revoked: Vec<OrgConnectionListItem>,
+}
+
+/// Org-wide Connect policy, including the Monitor Wall ceiling.
+///
+/// `configured` is false when the organisation has no stored row and these
+/// are the fail-safe defaults (admins only, knock only, session only, DLP and
+/// relay isolation on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgConnectPolicy {
+    pub org_uuid: Uuid,
+    pub handshake_policy: ConnectHandshakePolicy,
+    pub monitor_privacy_ceiling: MonitorPrivacyCeiling,
+    pub allowed_domains: Vec<String>,
+    pub default_external_chat_policy: ExternalChatPolicy,
+    pub enforce_dlp_watermark: bool,
+    pub isolate_relay_memory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
+    pub configured: bool,
+}
+
+/// Body for `POST /api/v1/orgs/{org_uuid}/connections/invite`.
+///
+/// Provide `target_org_uuid`, `target_domain`, or both. The server rejects a
+/// body that names neither. `target_domain` must be a verified domain of the
+/// target organisation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteOrgConnectionRequest<'a> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_org_uuid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_domain: Option<&'a str>,
+}
+
+impl<'a> InviteOrgConnectionRequest<'a> {
+    /// Invite a known organisation by its UUID.
+    pub fn for_org(target_org_uuid: Uuid) -> Self {
+        Self {
+            target_org_uuid: Some(target_org_uuid),
+            target_domain: None,
+        }
+    }
+
+    /// Invite the organisation that has verified `target_domain`.
+    pub fn for_domain(target_domain: &'a str) -> Self {
+        Self {
+            target_org_uuid: None,
+            target_domain: Some(target_domain),
+        }
+    }
+}
+
+/// Body for `PUT /api/v1/orgs/{org_uuid}/connect-policy`.
+///
+/// Every field is required. This replaces the org policy; it does not patch it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOrgConnectPolicyRequest {
+    pub handshake_policy: ConnectHandshakePolicy,
+    pub monitor_privacy_ceiling: MonitorPrivacyCeiling,
+    pub allowed_domains: Vec<String>,
+    pub default_external_chat_policy: ExternalChatPolicy,
+    pub enforce_dlp_watermark: bool,
+    pub isolate_relay_memory: bool,
+}
+
+/// Authoritative cross-org membership check.
+///
+/// A negative answer is exactly `{"verified":false}` and carries no org or
+/// user fields. `verified: true` means the host and external organisations
+/// have an **active** bilateral link and `user_uuid` is an active member of
+/// the external organisation. It does not reveal internal rooms or whether a
+/// non-member account exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedMemberVerification {
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_uuid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlp_watermarked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_memory_isolated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_privacy_ceiling: Option<MonitorPrivacyCeiling>,
+}
+
+/// Privacy-preserving discovery of a Connect target.
+///
+/// `GuestFallback` is the answer for every input that is not a verified
+/// organisation domain, including an unknown person at a known domain. It
+/// does not say whether that person has an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectTargetResolution {
+    /// A verified ButtrBase organisation owns this domain.
+    VerifiedOrg {
+        org_uuid: Uuid,
+        org_name: String,
+        verified_domain: String,
+    },
+    /// No verified organisation. No user or domain identity is included.
+    GuestFallback,
 }
 
 // ── Backwards compatibility / Legacy structures ──────────────────────────────
@@ -1654,5 +1931,268 @@ mod tests {
         assert_eq!(inv.amount, 999);
         assert_eq!(inv.status, "paid");
         assert!(inv.subscription_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod connect_serde_tests {
+    use super::*;
+
+    fn round_trip<T>(value: &T) -> T
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).unwrap();
+        let parsed: T = serde_json::from_str(&json).unwrap();
+        assert_eq!(&parsed, value);
+        parsed
+    }
+
+    #[test]
+    fn status_and_policy_enums_use_snake_case_wire_values() {
+        let cases = [
+            (OrgConnectionStatus::Pending, "pending"),
+            (OrgConnectionStatus::Active, "active"),
+            (OrgConnectionStatus::Revoked, "revoked"),
+            (OrgConnectionStatus::Declined, "declined"),
+        ];
+        for (value, wire) in cases {
+            assert_eq!(value.as_str(), wire);
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            let parsed: OrgConnectionStatus = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, value);
+        }
+
+        assert_eq!(
+            serde_json::to_string(&ConnectHandshakePolicy::AdminsOnly).unwrap(),
+            "\"admins_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ConnectHandshakePolicy::MemberRequest).unwrap(),
+            "\"member_request\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ConnectHandshakePolicy::Open).unwrap(),
+            "\"open\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ExternalChatPolicy::ConnectPersistent).unwrap(),
+            "\"connect_persistent\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ExternalChatPolicy::ReadonlyArchive).unwrap(),
+            "\"readonly_archive\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ExternalChatPolicy::SessionOnly).unwrap(),
+            "\"session_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&MonitorPrivacyCeiling::PulseOnly).unwrap(),
+            "\"pulse_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&MonitorPrivacyCeiling::ListenWithBadge).unwrap(),
+            "\"listen_with_badge\""
+        );
+        assert_eq!(
+            serde_json::to_string(&MonitorPrivacyCeiling::KnockOnly).unwrap(),
+            "\"knock_only\""
+        );
+    }
+
+    #[test]
+    fn unknown_status_is_rejected() {
+        let err = serde_json::from_str::<OrgConnectionStatus>("\"internal_only\"").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unknown variant") || msg.contains("internal_only"));
+    }
+
+    #[test]
+    fn org_connection_round_trip_omits_unset_actors() {
+        let created = DateTime::parse_from_rfc3339("2026-12-09T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let conn = OrgConnection {
+            connection_id: Uuid::from_u128(1),
+            initiator_org_uuid: Uuid::from_u128(2),
+            target_org_uuid: Uuid::from_u128(3),
+            target_domain: "partner.example".into(),
+            status: OrgConnectionStatus::Pending,
+            handshake_policy: ConnectHandshakePolicy::AdminsOnly,
+            default_external_chat_policy: ExternalChatPolicy::SessionOnly,
+            dlp_watermarked: true,
+            relay_memory_isolated: true,
+            invited_by_user_uuid: Uuid::from_u128(4),
+            accepted_by_user_uuid: None,
+            revoked_by_user_uuid: None,
+            created_at: created,
+            updated_at: created,
+            revoked_at: None,
+        };
+        let json = serde_json::to_value(&conn).unwrap();
+        assert!(json.get("accepted_by_user_uuid").is_none());
+        assert!(json.get("revoked_at").is_none());
+        assert_eq!(json["status"], "pending");
+        assert_eq!(json["handshake_policy"], "admins_only");
+        assert_eq!(json["default_external_chat_policy"], "session_only");
+        round_trip(&conn);
+    }
+
+    #[test]
+    fn invite_request_omits_the_unset_target() {
+        let by_domain = InviteOrgConnectionRequest::for_domain("partner.example");
+        let json = serde_json::to_value(&by_domain).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"target_domain": "partner.example"})
+        );
+
+        let by_org = InviteOrgConnectionRequest::for_org(Uuid::from_u128(9));
+        let json = serde_json::to_value(&by_org).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"target_org_uuid": Uuid::from_u128(9)})
+        );
+        assert!(json.get("target_domain").is_none());
+    }
+
+    #[test]
+    fn policy_update_round_trip_requires_every_field() {
+        let req = UpdateOrgConnectPolicyRequest {
+            handshake_policy: ConnectHandshakePolicy::Open,
+            monitor_privacy_ceiling: MonitorPrivacyCeiling::KnockOnly,
+            allowed_domains: vec!["acme.example".into()],
+            default_external_chat_policy: ExternalChatPolicy::ReadonlyArchive,
+            enforce_dlp_watermark: true,
+            isolate_relay_memory: true,
+        };
+        let parsed = round_trip(&req);
+        assert_eq!(parsed.allowed_domains, vec!["acme.example".to_string()]);
+        let err =
+            serde_json::from_str::<UpdateOrgConnectPolicyRequest>(r#"{"handshake_policy":"open"}"#)
+                .unwrap_err();
+        assert!(err.to_string().contains("missing field"));
+    }
+
+    #[test]
+    fn negative_member_verification_carries_no_org_or_user_fields() {
+        let parsed: ConnectedMemberVerification =
+            serde_json::from_str(r#"{"verified":false}"#).unwrap();
+        assert!(!parsed.verified);
+        assert!(parsed.org_uuid.is_none());
+        assert!(parsed.org_name.is_none());
+        assert!(parsed.verified_domain.is_none());
+        assert!(parsed.dlp_watermarked.is_none());
+        assert!(parsed.relay_memory_isolated.is_none());
+        assert!(parsed.monitor_privacy_ceiling.is_none());
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(json, serde_json::json!({"verified": false}));
+    }
+
+    #[test]
+    fn positive_member_verification_round_trip() {
+        let body = serde_json::json!({
+            "verified": true,
+            "org_uuid": Uuid::from_u128(7),
+            "org_name": "Partner",
+            "verified_domain": "partner.example",
+            "dlp_watermarked": true,
+            "relay_memory_isolated": true,
+            "monitor_privacy_ceiling": "knock_only"
+        });
+        let parsed: ConnectedMemberVerification = serde_json::from_value(body.clone()).unwrap();
+        assert!(parsed.verified);
+        assert_eq!(parsed.org_name.as_deref(), Some("Partner"));
+        assert_eq!(
+            parsed.monitor_privacy_ceiling,
+            Some(MonitorPrivacyCeiling::KnockOnly)
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), body);
+    }
+
+    #[test]
+    fn guest_fallback_omits_org_and_user_identity() {
+        let parsed: ConnectTargetResolution =
+            serde_json::from_str(r#"{"kind":"guest_fallback"}"#).unwrap();
+        assert_eq!(parsed, ConnectTargetResolution::GuestFallback);
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(json, serde_json::json!({"kind": "guest_fallback"}));
+        assert!(json.get("org_uuid").is_none());
+        assert!(json.get("org_name").is_none());
+        assert!(json.get("verified_domain").is_none());
+        assert!(json.get("email").is_none());
+        assert!(json.get("user_uuid").is_none());
+    }
+
+    #[test]
+    fn guest_fallback_ignores_null_identity_fields() {
+        let parsed: ConnectTargetResolution = serde_json::from_str(
+            r#"{"kind":"guest_fallback","org_uuid":null,"org_name":null,"email":null}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, ConnectTargetResolution::GuestFallback);
+    }
+
+    #[test]
+    fn verified_org_resolution_round_trip() {
+        let value = ConnectTargetResolution::VerifiedOrg {
+            org_uuid: Uuid::from_u128(11),
+            org_name: "Acme".into(),
+            verified_domain: "acme.example".into(),
+        };
+        let json = serde_json::to_value(&value).unwrap();
+        assert_eq!(json["kind"], "verified_org");
+        assert_eq!(json["verified_domain"], "acme.example");
+        round_trip(&value);
+    }
+
+    #[test]
+    fn connection_list_groups_round_trip_and_defaults() {
+        let item = OrgConnectionListItem {
+            connection_id: Uuid::from_u128(21),
+            org_uuid: Uuid::from_u128(22),
+            org_name: "Partner".into(),
+            verified_domain: Some("partner.example".into()),
+            status: OrgConnectionStatus::Active,
+            dlp_watermarked: true,
+            relay_memory_isolated: true,
+            default_external_chat_policy: ExternalChatPolicy::ConnectPersistent,
+            monitor_privacy_ceiling: MonitorPrivacyCeiling::ListenWithBadge,
+        };
+        let list = OrgConnectionList {
+            active: vec![item],
+            pending_incoming: vec![],
+            pending_outgoing: vec![],
+            recently_revoked: vec![],
+        };
+        let parsed = round_trip(&list);
+        assert_eq!(parsed.active.len(), 1);
+        assert_eq!(parsed.active[0].org_name, "Partner");
+        assert!(parsed.recently_revoked.is_empty());
+
+        let empty: OrgConnectionList = serde_json::from_str("{}").unwrap();
+        assert!(empty.active.is_empty());
+        assert!(empty.pending_incoming.is_empty());
+    }
+
+    #[test]
+    fn unconfigured_policy_round_trip() {
+        let policy = OrgConnectPolicy {
+            org_uuid: Uuid::from_u128(30),
+            handshake_policy: ConnectHandshakePolicy::AdminsOnly,
+            monitor_privacy_ceiling: MonitorPrivacyCeiling::KnockOnly,
+            allowed_domains: vec![],
+            default_external_chat_policy: ExternalChatPolicy::SessionOnly,
+            enforce_dlp_watermark: true,
+            isolate_relay_memory: true,
+            updated_at: None,
+            configured: false,
+        };
+        let json = serde_json::to_value(&policy).unwrap();
+        assert_eq!(json["configured"], false);
+        assert!(json.get("updated_at").is_none());
+        round_trip(&policy);
     }
 }

@@ -49,11 +49,14 @@ mod negotiator;
 pub use client::ButtrBaseClient;
 pub use error::Error;
 pub use models::{
-    AppRpConfig, Environment, FinanceStepUpBegin, FinanceStepUpChallenge, FinanceStepUpComplete,
-    FinanceStepUpResult, PasskeyAuthChallenge, PasskeyAuthComplete, PasskeyAuthResult,
-    PasskeyListItem, PasskeyRegistrationChallenge, PasskeyRegistrationComplete,
-    PasskeyRegistrationResult, PasskeySignupChallengeResponse, UpdateAppRpConfig,
-    UpdateAppRpConfigRequest,
+    AppRpConfig, ConnectHandshakePolicy, ConnectTargetResolution, ConnectedMemberVerification,
+    Environment, ExternalChatPolicy, FinanceStepUpBegin, FinanceStepUpChallenge,
+    FinanceStepUpComplete, FinanceStepUpResult, InviteOrgConnectionRequest, MonitorPrivacyCeiling,
+    OrgConnectPolicy, OrgConnection, OrgConnectionList, OrgConnectionListItem, OrgConnectionStatus,
+    PasskeyAuthChallenge, PasskeyAuthComplete, PasskeyAuthResult, PasskeyListItem,
+    PasskeyRegistrationChallenge, PasskeyRegistrationComplete, PasskeyRegistrationResult,
+    PasskeySignupChallengeResponse, UpdateAppRpConfig, UpdateAppRpConfigRequest,
+    UpdateOrgConnectPolicyRequest,
 };
 pub use verify::{
     assert_app_uuid, verify_pts_claim_isolation, AuthContext, ClaimPollBatchSoa, Claims,
