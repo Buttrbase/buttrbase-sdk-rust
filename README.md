@@ -241,6 +241,44 @@ let saml_result = client.saml_callback(&serde_json::json!({ "SAMLResponse": "...
 let org = client.get_org_by_domain("example.com").await?;
 ```
 
+### HumChat Connect (bilateral org connections)
+
+User-bearer calls for the shipped org-connections API. Paths are under
+`/api/v1`, matching the rest of this client. Responses are the JSON body
+itself (not a `{data: ...}` envelope). `403`, `404`, and `409` come back as
+`Error::Api` and are not retried.
+
+```rust
+use buttrbase_sdk::{InviteOrgConnectionRequest, UpdateOrgConnectPolicyRequest};
+
+let link = client.invite_org_connection(
+    bearer,
+    org_uuid,
+    &InviteOrgConnectionRequest::for_domain("partner.example"),
+).await?;
+let links = client.list_org_connections(bearer, org_uuid).await?;
+let policy = client.get_org_connect_policy(bearer, org_uuid).await?;
+client.update_org_connect_policy(bearer, org_uuid, &UpdateOrgConnectPolicyRequest { /* ... */ }).await?;
+client.accept_org_connection(bearer, target_org_uuid, link.connection_id).await?;
+client.revoke_org_connection(bearer, org_uuid, link.connection_id).await?;
+
+// Active bilateral link AND active membership of the external org.
+// `verified: false` carries no org or user fields.
+let check = client.verify_connected_member(
+    bearer, host_org_uuid, external_org_uuid, user_uuid,
+).await?;
+
+// `@` is sent as `email`; anything else as `domain`.
+// Unknown domains and unknown people are `GuestFallback` with no user identity.
+let target = client.resolve_connect_target(bearer, "ada@partner.example").await?;
+```
+
+These methods exchange link governance only (`status`, handshake policy,
+external-chat retention, Monitor Wall ceiling, DLP watermark, relay-memory
+isolation). They do not read internal-only rooms, breakout chats, or
+synthesis, and a guest-fallback discovery result is not evidence that a
+person has no account.
+
 ### Password Management
 
 ```rust

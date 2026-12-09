@@ -1866,9 +1866,8 @@ impl ButtrBaseClient {
         } else {
             format!("/api/passkeys/authenticate/begin?{}", params.join("&"))
         };
-        let resp: DataWrapper<PasskeyAuthChallenge> = self
-            .send(self.app_request(Method::POST, &path))
-            .await?;
+        let resp: DataWrapper<PasskeyAuthChallenge> =
+            self.send(self.app_request(Method::POST, &path)).await?;
         Ok(resp.data)
     }
 
@@ -2069,6 +2068,192 @@ impl ButtrBaseClient {
             .await?;
         Ok(resp.data)
     }
+
+    // ── HumChat Connect (bilateral org connections) ───────────────────────
+    //
+    // Paths are the shipped org-connections routes (`/api/v1/...`), the same
+    // prefix as the rest of this client. Responses are the JSON body itself,
+    // not a `{data: ...}` envelope. A 403/404/409 is returned as [`Error::Api`]
+    // and is not retried.
+
+    /// Create a pending bilateral connection, or activate it when the target
+    /// handshake policy is `open` and the initiator domain is allowlisted.
+    ///
+    /// Calls `POST /api/v1/orgs/{org_uuid}/connections/invite` with the
+    /// caller's bearer token. The caller must be allowed to invite for
+    /// `org_uuid` (admin, or member when that org's handshake policy permits)
+    /// and the `humchat.connect_orgs` entitlement must be enabled.
+    ///
+    /// ```rust,ignore
+    /// let link = bb.invite_org_connection(
+    ///     &admin_bearer,
+    ///     org_uuid,
+    ///     &InviteOrgConnectionRequest::for_domain("partner.example"),
+    /// ).await?;
+    /// ```
+    pub async fn invite_org_connection(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        req: &InviteOrgConnectionRequest<'_>,
+    ) -> Result<OrgConnection, Error> {
+        self.send(
+            self.user_request(
+                Method::POST,
+                &format!("/api/v1/orgs/{org_uuid}/connections/invite"),
+                bearer,
+            )
+            .json(req),
+        )
+        .await
+    }
+
+    /// Accept a pending bilateral connection as an admin of the target org.
+    ///
+    /// Calls `POST /api/v1/orgs/{org_uuid}/connections/{connection_id}/accept`.
+    /// The server rejects a caller who is not the target org (403) and a link
+    /// that is already active, revoked, or declined (409).
+    pub async fn accept_org_connection(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        connection_id: Uuid,
+    ) -> Result<OrgConnection, Error> {
+        self.send(self.user_request(
+            Method::POST,
+            &format!("/api/v1/orgs/{org_uuid}/connections/{connection_id}/accept"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Revoke a pending or active link. Either organisation's admin may revoke.
+    ///
+    /// Calls `POST /api/v1/orgs/{org_uuid}/connections/{connection_id}/revoke`.
+    /// Revocation takes effect immediately. The server emits
+    /// `org_connection.revoked` to both orgs. A missing link is a 404.
+    pub async fn revoke_org_connection(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        connection_id: Uuid,
+    ) -> Result<OrgConnection, Error> {
+        self.send(self.user_request(
+            Method::POST,
+            &format!("/api/v1/orgs/{org_uuid}/connections/{connection_id}/revoke"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// List active, pending incoming, pending outgoing, and recently revoked
+    /// links visible to `org_uuid`, with the counterparty's org metadata.
+    ///
+    /// Calls `GET /api/v1/orgs/{org_uuid}/connections`. Rows describe the other
+    /// organisation, not individual users, and do not include internal rooms.
+    pub async fn list_org_connections(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+    ) -> Result<OrgConnectionList, Error> {
+        self.send(self.user_request(
+            Method::GET,
+            &format!("/api/v1/orgs/{org_uuid}/connections"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Read the org Connect policy, including the Monitor Wall ceiling.
+    ///
+    /// Calls `GET /api/v1/orgs/{org_uuid}/connect-policy`. A missing stored row
+    /// comes back with `configured: false` and the fail-safe defaults.
+    pub async fn get_org_connect_policy(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+    ) -> Result<OrgConnectPolicy, Error> {
+        self.send(self.user_request(
+            Method::GET,
+            &format!("/api/v1/orgs/{org_uuid}/connect-policy"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Replace the org Connect policy. Every field on `req` is required.
+    ///
+    /// Calls `PUT /api/v1/orgs/{org_uuid}/connect-policy`.
+    pub async fn update_org_connect_policy(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        req: &UpdateOrgConnectPolicyRequest,
+    ) -> Result<OrgConnectPolicy, Error> {
+        self.send(
+            self.user_request(
+                Method::PUT,
+                &format!("/api/v1/orgs/{org_uuid}/connect-policy"),
+                bearer,
+            )
+            .json(req),
+        )
+        .await
+    }
+
+    /// Authoritative check that `host_org_uuid` and `external_org_uuid` have an
+    /// **active** bilateral link and that `user_uuid` is an active, non-revoked
+    /// member of the external organisation.
+    ///
+    /// Calls
+    /// `GET /api/v1/orgs/{host_org_uuid}/connections/verify-member/{external_org_uuid}/{user_uuid}`.
+    /// A negative answer is `verified: false` with no org or user fields. The
+    /// caller must be a member of the host org (403 otherwise). This does not
+    /// fetch internal-only rooms, chats, or synthesis.
+    pub async fn verify_connected_member(
+        &self,
+        bearer: &str,
+        host_org_uuid: Uuid,
+        external_org_uuid: Uuid,
+        user_uuid: Uuid,
+    ) -> Result<ConnectedMemberVerification, Error> {
+        self.send(self.user_request(
+            Method::GET,
+            &format!(
+                "/api/v1/orgs/{host_org_uuid}/connections/verify-member/{external_org_uuid}/{user_uuid}"
+            ),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Privacy-preserving email or domain discovery.
+    ///
+    /// Calls `POST /api/v1/connect/resolve-target`. A value containing `@` is
+    /// sent as `email`; anything else is sent as `domain`. A verified
+    /// organisation domain returns [`ConnectTargetResolution::VerifiedOrg`].
+    /// Every other input, including an unknown person at a known domain,
+    /// returns [`ConnectTargetResolution::GuestFallback`] with no user identity.
+    ///
+    /// ```rust,ignore
+    /// let target = bb.resolve_connect_target(&bearer, "ada@partner.example").await?;
+    /// ```
+    pub async fn resolve_connect_target(
+        &self,
+        bearer: &str,
+        email_or_domain: &str,
+    ) -> Result<ConnectTargetResolution, Error> {
+        let body = if email_or_domain.contains('@') {
+            serde_json::json!({ "email": email_or_domain })
+        } else {
+            serde_json::json!({ "domain": email_or_domain })
+        };
+        self.send(
+            self.user_request(Method::POST, "/api/v1/connect/resolve-target", bearer)
+                .json(&body),
+        )
+        .await
+    }
 }
 
 // ── Response parsing helpers ──────────────────────────────────────────────
@@ -2100,7 +2285,10 @@ fn parse_error_body(status: StatusCode, body: &str) -> Error {
     // `{ "message": ... }` (ButtrBase uses both shapes).
     if let Ok(api_err) = serde_json::from_str::<ApiErrorBody>(body) {
         let (message, code) = if let Some(detail) = api_err.error {
-            (detail.message, detail.code)
+            match detail {
+                ApiErrorValue::Detail(detail) => (detail.message, detail.code),
+                ApiErrorValue::Message(message) => (message, None),
+            }
         } else if let Some(msg) = api_err.message {
             (msg, None)
         } else {
@@ -3440,6 +3628,32 @@ mod tests {
             } => {
                 assert_eq!(status, 403);
                 assert_eq!(message, "Forbidden");
+            }
+            e => panic!("unexpected: {:?}", e),
+        }
+    }
+
+    // ── error: backend AppError string shape `{"error":"..."}` ─────────────
+
+    #[tokio::test]
+    async fn test_error_string_shape_is_api_error() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/wallet");
+            then.status(404)
+                .json_body(json!({"error": "connection not found"}));
+        });
+        let client = make_client(&server);
+        let result = client.wallet("tok").await;
+        match result.unwrap_err() {
+            Error::Api {
+                status,
+                message,
+                code,
+            } => {
+                assert_eq!(status, 404);
+                assert_eq!(message, "connection not found");
+                assert_eq!(code, None);
             }
             e => panic!("unexpected: {:?}", e),
         }
