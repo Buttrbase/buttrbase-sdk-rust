@@ -405,6 +405,13 @@ impl ButtrBaseClient {
         parse_response(resp).await
     }
 
+    /// [`Self::send`] for routes that may or may not wrap their payload in
+    /// `{ "data": … }`. See [`Enveloped`].
+    async fn send_enveloped<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T, Error> {
+        let resp: Enveloped<T> = self.send(req).await?;
+        Ok(resp.into_inner())
+    }
+
     async fn send_empty(&self, req: RequestBuilder) -> Result<(), Error> {
         let req = req.build().map_err(|e| Error::Unexpected {
             status: 0,
@@ -606,116 +613,40 @@ impl ButtrBaseClient {
         .await
     }
 
-    /// App-id sentinel sent by [`verify_otp_with_org`] on the org-scoped
-    /// verify path when the caller has no numeric `app_id` — only a UUID.
-    ///
-    /// Traced against `buttrbase-backend-rust` source (2026-08-09, not
-    /// executed — there is no live backend/test tenancy available from this
-    /// environment): `app_id` is used ONLY for token-*policy* resolution
-    /// (`decide_access_alg`, `resolve_token_policy`, the per-scope
-    /// step-up-gate check inside `resolve_token_scopes`) — never for the
-    /// user/org identity lookup (`resolve_otp_user` takes `_app_id: i32`
-    /// and never reads it; the org lookup is keyed entirely on `org_uuid`).
-    /// `resolve_token_policy` resolves an unmatched `(app_id, org_uuid)` /
-    /// `(app_id, NIL_ORG)` composite key to `ResolvedTokenPolicy::default()`,
-    /// whose `scope_strategy_windowed` is `false` — the same "no app-level
-    /// step-up policy configured" default any ordinary app without this
-    /// feature gets. With `windowed == false` the per-scope gate loop in
-    /// `resolve_token_scopes` never runs, so this sentinel cannot widen
-    /// scopes, strip gating that would otherwise apply, or misdirect the
-    /// org boundary — it degrades only to the platform's existing default
-    /// policy (HS256, unwindowed scopes). `i32::MAX` is additionally chosen
-    /// to make an accidental collision with a real sequential `app_id`
-    /// primary key effectively impossible.
-    ///
-    /// *** CORRECTION 2026-08-09 — THE PARAGRAPH ABOVE IS WRONG WHERE IT
-    /// MATTERS. Read this before relying on it. ***
-    ///
-    /// "cannot widen scopes / strip gating that would otherwise apply" does
-    /// not hold. Verified in the backend, not inferred:
-    /// `resolve_token_scopes` (buttrbase-backend-rust
-    /// `src/routes/app_auth.rs:282-310`) runs the per-scope gate loop
-    /// **only inside `if windowed`**. Within that branch, any scope whose
-    /// `gates::resolve_gate(db, app_id, org_uuid, &scope)` reports
-    /// `required_factor != RequiredFactor::None` is EXCLUDED from the token.
-    ///
-    /// So `windowed == false` does not mean "gating is preserved" — it means
-    /// **the gate is never consulted**, and step-up-gated scopes (e.g. ones
-    /// requiring MFA) are handed out WITHOUT the step-up. That is strictly
-    /// wider than what a windowed policy would have issued.
-    ///
-    /// The "degrades only to the platform default" claim is therefore true
-    /// ONLY IF this app has no `token_policies` row. If it has one specifying
-    /// `scope_strategy = "windowed"`, this sentinel silently bypasses it.
-    /// Whether zlack's app has such a row was NOT determined — it needs a
-    /// query against the real database.
-    ///
-    /// THE FIX is server-side and already half-written in the backend:
-    /// `app_auth.rs:1009-1012` resolves `policy_app_id` from the app UUID via
-    /// `applications::Entity::find()`, with a comment saying that is what the
-    /// policy resolver wants. `:856` should do the same instead of trusting
-    /// `body.app_id`. Until that lands, DO NOT SHIP a client build that
-    /// reaches this path — see task #69/#80.
-    const APP_ID_UNKNOWN: i32 = i32::MAX;
-
     /// Verify the OTP the user received, ENFORCING organization scope when
     /// `org_uuid` is `Some`.
     ///
-    /// # Why this method exists — do not "simplify" it back to `verify_otp`
-    /// `verify_otp` posts to `/api/v1/auth/otp/verify`
-    /// (`buttrbase-backend-rust` `routes/auth_core.rs::verify_otp`), which
-    /// has NO org parameter: any account matching email+otp succeeds
-    /// regardless of which organization the caller is trying to enter.
-    /// Dropping the org argument to make a call site compile silently
-    /// removes org scoping from authentication — do not do that.
+    /// Posts `{ email, otp, app_uuid, org_uuid }` to `/api/v1/auth/otp/verify`
+    /// (`buttrbase-backend-rust` `routes/auth_core.rs::verify_otp`). With
+    /// `org_uuid` present that handler looks the org up (404 if unknown) and
+    /// requires an `orgusers` row for one of the account's users in THIS app
+    /// (404 "User is not a member of this organization" otherwise), then signs
+    /// the token with the policy of the real application row resolved from
+    /// `app_uuid`. Traced against backend `main` @ `aeb6a06`; not executed
+    /// against a live deployment from this crate.
     ///
-    /// This method instead targets the ORG-ENFORCING route
-    /// (`POST /api/app/auth/otp/verify`, `routes/app_auth.rs::otp_verify`)
-    /// when `org_uuid` is `Some`. Traced against that handler's source (not
-    /// executed): it 400s if `org_uuid` is empty, `Uuid::parse_str`s it
-    /// (400 on garbage), and resolves the user WITHIN that org via
-    /// `resolve_otp_user`, which 404s if the account has no `orgusers` row
-    /// in the target org. `app_uuid` there is `Option<Uuid>`, so this route
-    /// is not purely slug-based despite what `verify_otp_legacy`'s old
-    /// (removed) deprecation note claimed.
+    /// # Do not "simplify" this to `verify_otp`
+    /// Dropping `org_uuid` lets the server pick the org (the single
+    /// membership, or `409` with a picker when there are several). A caller
+    /// that already knows which org the user is entering must send it.
     ///
-    /// When `org_uuid` is `None` (the signup path never runs the
-    /// pre-OTP org lookup, and a lookup that failed open also leaves this
-    /// `None` — see call-site comments), this delegates to plain
-    /// [`Self::verify_otp`] — byte-identical to the pre-org-scoping
-    /// request, so signup and lookup-outage flows are unaffected.
+    /// # Fail-closed input handling
+    /// - `None`, or a blank string, takes the no-org path: byte-identical to
+    ///   [`Self::verify_otp`], so signup and lookup-outage flows are unchanged.
+    /// - A non-blank value that is not a UUID is an error and NO request is
+    ///   sent. Turning it into "no org" would hand org selection back to the
+    ///   server for a caller who asked for a specific org.
     ///
-    /// # Fields this route requires that a UUID-only caller cannot supply
-    /// The backend's `OtpVerifyRequest` also requires `app_name: String`
-    /// and `app_id: i32`, which a caller holding only `app_uuid` (no
-    /// numeric id or human-readable name) cannot supply real values for.
-    /// Traced against source (not executed):
-    /// - `app_name`: `find_app_by_name_or_uuid` tries a name-match FIRST
-    ///   and falls back to the `app_uuid` hint only on a miss. This sends
-    ///   `app_uuid`'s own string form, making a collision with a real
-    ///   registered app name vanishingly unlikely and forcing the
-    ///   (correct) uuid-fallback branch.
-    /// - `app_id`: see `Self::APP_ID_UNKNOWN` — policy-only, traced safe.
-    /// - `org_name`: `resolve_otp_user` never receives `org_name` — the org
-    ///   lookup is 100% `org_uuid`-keyed. `org_name` is only ever embedded
-    ///   as a display claim in the minted JWT via `sign_access_token`/
-    ///   `sign_refresh_token`. This sends a value derived from `org_uuid`
-    ///   (never empty, since the route 400s on an empty string) rather
-    ///   than a fabricated name, and tags it so a decoded token visibly
-    ///   shows it was populated by a uuid-only caller.
+    /// # History
+    /// Earlier versions posted to `/api/app/auth/otp/verify` with a
+    /// fabricated `app_name`/`org_name` and a sentinel numeric `app_id`,
+    /// because that route needs a numeric app id a UUID-only caller does not
+    /// have. The backend resolved token policy from that sentinel, so a windowed
+    /// step-up policy on the app was skipped. The v1 route needs none of
+    /// those fields and resolves policy from the real app.
     ///
-    /// None of the three substitutions above affect the org-membership
-    /// boundary this method exists to close — that boundary is enforced
-    /// entirely by `org_uuid`, checked server-side against real
-    /// `organizations`/`orgusers` rows.
-    ///
-    /// # What is NOT verified by this crate
-    /// There is no live backend or test tenancy reachable from this
-    /// environment. Nothing above was empirically exercised — it is traced
-    /// from `buttrbase-backend-rust` source only. Neither "a same-org user
-    /// authenticates" nor "a cross-org user is refused" has been run. See
-    /// the `#[ignore]`d integration test in this crate for exactly what
-    /// must be run, and where, before this is trusted in production.
+    /// When the backend includes it, the returned [`TokenPair::org_access`]
+    /// carries the caller's role and permissions in `org_uuid`.
     pub async fn verify_otp_with_org(
         &self,
         email: &str,
@@ -723,21 +654,22 @@ impl ButtrBaseClient {
         app_uuid: Uuid,
         org_uuid: Option<&str>,
     ) -> Result<TokenPair, Error> {
-        let Some(org_uuid) = org_uuid.filter(|s| !s.trim().is_empty()) else {
+        let Some(org_uuid) = org_uuid.map(str::trim).filter(|s| !s.is_empty()) else {
             // No org context — identical to the pre-org-scoping request.
             return self.verify_otp(email, otp, app_uuid).await;
         };
+        let org_uuid = Uuid::parse_str(org_uuid).map_err(|_| Error::Unexpected {
+            status: 400,
+            body: "org_uuid must be a valid UUID".into(),
+        })?;
         let body = serde_json::json!({
-            "otp": otp,
             "email": email,
+            "otp": otp,
             "app_uuid": app_uuid,
-            "app_name": format!("uuid-only:{app_uuid}"),
-            "app_id": Self::APP_ID_UNKNOWN,
             "org_uuid": org_uuid,
-            "org_name": format!("uuid-only:{org_uuid}"),
         });
         self.send(
-            self.app_request(Method::POST, "/api/app/auth/otp/verify")
+            self.app_request(Method::POST, "/api/v1/auth/otp/verify")
                 .json(&body),
         )
         .await
@@ -754,10 +686,11 @@ impl ButtrBaseClient {
     /// `POST /api/app/auth/otp/verify` (`routes/app_auth.rs::otp_verify`),
     /// which is live, matches `app_name` as a slug FIRST
     /// (`find_app_by_name_or_uuid`), and genuinely enforces org membership
-    /// (`resolve_otp_user` 404s outside the target org). It is the same
-    /// route [`Self::verify_otp_with_org`] now targets for uuid-only
-    /// callers. Removed the attribute rather than leave a false claim
-    /// standing on a route this crate now depends on.
+    /// (`resolve_otp_user` 404s outside the target org). Removed the
+    /// attribute rather than leave a false claim standing on a live route.
+    ///
+    /// Callers holding only `app_uuid`/`org_uuid` should use
+    /// [`Self::verify_otp_with_org`], which targets `/api/v1/auth/otp/verify`.
     pub async fn verify_otp_legacy(
         &self,
         app_id: i32,
@@ -1651,17 +1584,19 @@ impl ButtrBaseClient {
 
     // ── Admin / session revocation ────────────────────────────────────────
     //
-    // Backend surfaces (verified against buttrbase-backend-rust):
-    //   POST /api/admin/sessions/revoke              — one JWT by `jti`
-    //   POST /api/organizations/{org}/revoke-all-sessions — nuclear, all users
-    //   POST /api/devices/{device}/revoke-all         — device-scoped
-    //   GET/POST /api/auth/sessions/*                — self-service only
+    // Backend surfaces (buttrbase-backend-rust `main` @ aeb6a06):
+    //   POST /api/admin/sessions/revoke                             — one JWT by `jti`
+    //   GET  /api/admin/orgs/{org}/sessions                         — an org's live sessions
+    //   POST /api/admin/orgs/{org}/sessions/revoke-all              — every session in an org
+    //   POST /api/admin/orgs/{org}/users/{user}/sessions/revoke-all — one user, one org
+    //   POST /api/organizations/{org}/revoke-all-sessions           — legacy nuclear route
+    //   POST /api/devices/{device}/revoke-all                       — device-scoped
+    //   GET/POST /api/auth/sessions/*, /api/app/auth/sessions*      — self-service only
     //
-    // There is **no** admin "revoke all sessions for user X" route. Products
-    // that deprovision one user must either:
-    //   • call [`revoke_jti`] once per captured JTI (least-privilege), or
-    //   • call [`org_revoke_all_sessions`] (nuclear — every user in the org).
-    // Prefer the former. Use [`revoke_user_sessions`] for the N×jti loop.
+    // To deprovision one user, call [`revoke_org_user_sessions`], or the
+    // legacy [`revoke_user_sessions`], which also revokes caller-supplied JTIs
+    // the server's session registry does not know about. The org-wide routes
+    // end every user's sessions; do not use them for one user.
 
     /// Default TTL for admin JTI blacklist entries (30 days = max refresh
     /// lifetime on ButtrBase; server clamps to [60, 30 days]).
@@ -1718,29 +1653,60 @@ impl ButtrBaseClient {
         Ok(revoked)
     }
 
-    /// Best-effort least-privilege multi-JTI revoke for one user's sessions.
+    /// Best-effort revoke of one user's sessions in one org. Returns
+    /// `(ok_count, err_count)` and always `Ok`; failures are counted, not
+    /// returned, so fail-open deprovision can ignore them once its local
+    /// blacklist has landed. New code should prefer
+    /// [`Self::revoke_org_user_sessions`], which returns the full outcome.
     ///
-    /// **API gap:** ButtrBase has no admin bulk-per-user revoke route. This
-    /// helper issues **one** [`Self::revoke_jti`] call per entry in `jtis`. Returns
-    /// `(ok_count, err_count)`. Callers that need fail-open deprovision
-    /// should ignore individual errors after local blacklist has landed.
+    /// When `org_uuid` and `user_uuid` both parse as UUIDs:
+    /// 1. One `POST /api/admin/orgs/{org_uuid}/users/{user_uuid}/sessions/revoke-all`
+    ///    ends every session the server registered for that user in that
+    ///    org, even when `jtis` is empty. `ok` counts the sessions it ended.
+    /// 2. Each supplied `jti` that call did not report is then revoked with
+    ///    [`Self::revoke_jti`]. Tokens minted before the server recorded
+    ///    sessions are not in its registry, so only their `jti` reaches them.
+    /// 3. If the bulk call fails it counts as one error, and every supplied
+    ///    `jti` is revoked individually.
     ///
-    /// `org_uuid` / `user_uuid` are **not** sent upstream (no route accepts
-    /// them for bulk revoke); they exist only so call sites stay self-documenting
-    /// when logging. Pass them for future-compat if a bulk route lands.
+    /// When either id is not a UUID the bulk route cannot be addressed, and
+    /// this is the original one-[`Self::revoke_jti`]-per-`jti` loop.
     pub async fn revoke_user_sessions(
         &self,
         bearer: &str,
-        _org_uuid: &str,
-        _user_uuid: &str,
+        org_uuid: &str,
+        user_uuid: &str,
         jtis: &[String],
         ttl_seconds: i64,
     ) -> Result<(usize, usize), Error> {
         let mut ok = 0usize;
         let mut err = 0usize;
+        let mut covered: Vec<String> = Vec::new();
+
+        if let (Ok(org), Ok(user)) = (
+            Uuid::parse_str(org_uuid.trim()),
+            Uuid::parse_str(user_uuid.trim()),
+        ) {
+            match self.revoke_org_user_sessions(bearer, org, user).await {
+                Ok(outcome) => {
+                    ok += outcome.revoked;
+                    covered = outcome.sessions;
+                }
+                Err(e) => {
+                    err += 1;
+                    tracing::warn!(
+                        org_uuid = %org,
+                        user_uuid = %user,
+                        error = %e,
+                        "bulk session revoke failed; revoking supplied jtis individually"
+                    );
+                }
+            }
+        }
+
         for jti in jtis {
             let jti = jti.trim();
-            if jti.is_empty() {
+            if jti.is_empty() || covered.iter().any(|c| c == jti) {
                 continue;
             }
             match self.revoke_jti(bearer, jti, ttl_seconds).await {
@@ -1749,6 +1715,70 @@ impl ButtrBaseClient {
             }
         }
         Ok((ok, err))
+    }
+
+    /// End every session one user has in one org.
+    ///
+    /// Calls `POST /api/admin/orgs/{org_uuid}/users/{user_uuid}/sessions/revoke-all`.
+    /// Requires org admin (or superuser) for `org_uuid`. The target must be a
+    /// member of that org (404 otherwise), and only sessions minted for
+    /// `org_uuid` are ended; the same person's sessions in other orgs are not.
+    pub async fn revoke_org_user_sessions(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        user_uuid: Uuid,
+    ) -> Result<SessionRevokeOutcome, Error> {
+        let resp: DataWrapper<SessionRevokeOutcome> = self
+            .send(self.user_request(
+                Method::POST,
+                &format!("/api/admin/orgs/{org_uuid}/users/{user_uuid}/sessions/revoke-all"),
+                bearer,
+            ))
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// List every live session in an org.
+    ///
+    /// Calls `GET /api/admin/orgs/{org_uuid}/sessions`. Requires org admin (or
+    /// superuser) for `org_uuid`. [`AuthSession::current`] marks the session
+    /// this request was made with.
+    pub async fn list_org_sessions(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+    ) -> Result<Vec<AuthSession>, Error> {
+        let resp: DataWrapper<Vec<AuthSession>> = self
+            .send(self.user_request(
+                Method::GET,
+                &format!("/api/admin/orgs/{org_uuid}/sessions"),
+                bearer,
+            ))
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// End every live session in an org, for every user.
+    ///
+    /// Calls `POST /api/admin/orgs/{org_uuid}/sessions/revoke-all`. Requires
+    /// org admin (or superuser). The caller's own session is kept (server
+    /// default `include_current=false`) and reported in
+    /// [`SessionRevokeOutcome::kept`]. Unlike the legacy
+    /// [`Self::org_revoke_all_sessions`], this reports which sessions ended.
+    pub async fn revoke_org_sessions(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+    ) -> Result<SessionRevokeOutcome, Error> {
+        let resp: DataWrapper<SessionRevokeOutcome> = self
+            .send(self.user_request(
+                Method::POST,
+                &format!("/api/admin/orgs/{org_uuid}/sessions/revoke-all"),
+                bearer,
+            ))
+            .await?;
+        Ok(resp.data)
     }
 
     // ── Passkeys (WebAuthn) ───────────────────────────────────────────────
@@ -2254,6 +2284,263 @@ impl ButtrBaseClient {
         )
         .await
     }
+
+    // ── Org members, ownership & leave ────────────────────────────────────
+
+    /// List the org roster.
+    ///
+    /// Calls `GET /api/v2/organizations/{org_uuid}/members`. Requires
+    /// membership in `org_uuid` (or superuser); a `guest` sees only their own
+    /// row.
+    pub async fn list_org_members(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+    ) -> Result<Vec<OrgMember>, Error> {
+        let resp: DataWrapper<Vec<OrgMember>> = self
+            .send(self.user_request(
+                Method::GET,
+                &format!("/api/v2/organizations/{org_uuid}/members"),
+                bearer,
+            ))
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Change a member's org role and/or active state.
+    ///
+    /// Calls `PATCH /api/v2/organizations/{org_uuid}/members/{user_uuid}`.
+    /// Requires org admin (or superuser); the server also refuses to grant or
+    /// change a role that outranks the caller's own (403). Returns the
+    /// updated roster row.
+    pub async fn update_org_member(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        user_uuid: Uuid,
+        req: &UpdateOrgMemberRequest,
+    ) -> Result<OrgMember, Error> {
+        let resp: DataWrapper<OrgMember> = self
+            .send(
+                self.user_request(
+                    Method::PATCH,
+                    &format!("/api/v2/organizations/{org_uuid}/members/{user_uuid}"),
+                    bearer,
+                )
+                .json(req),
+            )
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Remove a member from the org. The user account itself is not deleted.
+    ///
+    /// Calls `DELETE /api/v2/organizations/{org_uuid}/members/{user_uuid}`.
+    /// Requires org admin (or superuser). The server refuses self-removal and
+    /// removing the org's last owner (400).
+    pub async fn remove_org_member(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        user_uuid: Uuid,
+    ) -> Result<(), Error> {
+        self.send_empty(self.user_request(
+            Method::DELETE,
+            &format!("/api/v2/organizations/{org_uuid}/members/{user_uuid}"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Hand org ownership to another active member.
+    ///
+    /// Calls `POST /api/v2/organizations/{org_uuid}/ownership` with
+    /// `{ new_owner_uuid, previous_owner_role }`. Requires the caller to be an
+    /// owner of `org_uuid` (or superuser). The caller drops to
+    /// `previous_owner_role` (`"admin"` by default, or `"member"`).
+    pub async fn transfer_ownership(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        req: &TransferOwnershipRequest,
+    ) -> Result<TransferOwnershipResult, Error> {
+        self.send_enveloped(
+            self.user_request(
+                Method::POST,
+                &format!("/api/v2/organizations/{org_uuid}/ownership"),
+                bearer,
+            )
+            .json(req),
+        )
+        .await
+    }
+
+    /// Leave an org as the calling user.
+    ///
+    /// Calls `POST /api/v2/organizations/{org_uuid}/leave`. The last owner
+    /// (or last admin) is refused with 400 and must hand the role on first.
+    pub async fn leave_org(&self, bearer: &str, org_uuid: Uuid) -> Result<LeaveOrgResult, Error> {
+        self.send_enveloped(self.user_request(
+            Method::POST,
+            &format!("/api/v2/organizations/{org_uuid}/leave"),
+            bearer,
+        ))
+        .await
+    }
+
+    // ── Org access & lookup ───────────────────────────────────────────────
+
+    /// The caller's live role and effective permissions in `org_uuid`.
+    ///
+    /// Calls `GET /api/organizations/{org_uuid}/access`. A person must be a
+    /// member (403 otherwise); an app token must be scoped to `org_uuid`.
+    /// Inactive orgs are refused (403).
+    pub async fn get_org_access(&self, bearer: &str, org_uuid: Uuid) -> Result<OrgAccess, Error> {
+        let resp: DataWrapper<OrgAccess> = self
+            .send(self.user_request(
+                Method::GET,
+                &format!("/api/organizations/{org_uuid}/access"),
+                bearer,
+            ))
+            .await?;
+        Ok(resp.data)
+    }
+
+    /// Organisations `email` belongs to within `app_uuid`, for an org picker
+    /// before OTP verify.
+    ///
+    /// Calls `POST /api/auth/organizations/lookup` with `{ email, app_uuid }`.
+    /// An unknown email, or one with no membership in this app, comes back as
+    /// `Error::Api { status: 400, .. }`, not as an empty list.
+    pub async fn lookup_organizations(
+        &self,
+        email: &str,
+        app_uuid: Uuid,
+    ) -> Result<OrgLookupResult, Error> {
+        let body = serde_json::json!({ "email": email, "app_uuid": app_uuid });
+        self.send(
+            self.app_request(Method::POST, "/api/auth/organizations/lookup")
+                .json(&body),
+        )
+        .await
+    }
+
+    // ── Workspace roles & member permission overrides ─────────────────────
+
+    /// List the org's workspace roles.
+    ///
+    /// Calls `GET /api/v2/organizations/{org_uuid}/roles`.
+    pub async fn list_org_roles(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+    ) -> Result<Vec<OrgRole>, Error> {
+        self.send_enveloped(self.user_request(
+            Method::GET,
+            &format!("/api/v2/organizations/{org_uuid}/roles"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Create a workspace role. Requires org admin (or superuser).
+    ///
+    /// Calls `POST /api/v2/organizations/{org_uuid}/roles`.
+    pub async fn create_org_role(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        req: &CreateOrgRoleRequest,
+    ) -> Result<OrgRole, Error> {
+        self.send_enveloped(
+            self.user_request(
+                Method::POST,
+                &format!("/api/v2/organizations/{org_uuid}/roles"),
+                bearer,
+            )
+            .json(req),
+        )
+        .await
+    }
+
+    /// Update a workspace role. Requires org admin (or superuser).
+    ///
+    /// Calls `PATCH /api/v2/organizations/{org_uuid}/roles/{role_id}`.
+    pub async fn update_org_role(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        role_id: i32,
+        req: &UpdateOrgRoleRequest,
+    ) -> Result<OrgRole, Error> {
+        self.send_enveloped(
+            self.user_request(
+                Method::PATCH,
+                &format!("/api/v2/organizations/{org_uuid}/roles/{role_id}"),
+                bearer,
+            )
+            .json(req),
+        )
+        .await
+    }
+
+    /// Delete a workspace role. Requires org admin (or superuser).
+    ///
+    /// Calls `DELETE /api/v2/organizations/{org_uuid}/roles/{role_id}`.
+    pub async fn delete_org_role(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        role_id: i32,
+    ) -> Result<(), Error> {
+        self.send_empty(self.user_request(
+            Method::DELETE,
+            &format!("/api/v2/organizations/{org_uuid}/roles/{role_id}"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Read a member's permission overrides.
+    ///
+    /// Calls `GET /api/v2/organizations/{org_uuid}/members/{user_uuid}/permissions`.
+    pub async fn get_member_permissions(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        user_uuid: Uuid,
+    ) -> Result<MemberPermissions, Error> {
+        self.send_enveloped(self.user_request(
+            Method::GET,
+            &format!("/api/v2/organizations/{org_uuid}/members/{user_uuid}/permissions"),
+            bearer,
+        ))
+        .await
+    }
+
+    /// Replace a member's permission overrides with `req`. Requires org admin
+    /// (or superuser).
+    ///
+    /// Calls `PUT /api/v2/organizations/{org_uuid}/members/{user_uuid}/permissions`
+    /// with `{ allow, deny }`. A `deny` entry removes the scope even when the
+    /// member's role or a wildcard grants it.
+    pub async fn put_member_permissions(
+        &self,
+        bearer: &str,
+        org_uuid: Uuid,
+        user_uuid: Uuid,
+        req: &MemberPermissionOverrides,
+    ) -> Result<MemberPermissions, Error> {
+        self.send_enveloped(
+            self.user_request(
+                Method::PUT,
+                &format!("/api/v2/organizations/{org_uuid}/members/{user_uuid}/permissions"),
+                bearer,
+            )
+            .json(req),
+        )
+        .await
+    }
 }
 
 // ── Response parsing helpers ──────────────────────────────────────────────
@@ -2528,27 +2815,16 @@ mod tests {
         assert_eq!(pair.refresh_token, Some("refresh_jwt".to_string()));
     }
 
-    // ── verify_otp_with_org (task #69: org-scoping fix) ─────────────────────
+    // ── verify_otp_with_org (org-scoped sign-in) ─────────────────────────────
     //
-    // These two `#[tokio::test]`s below are routing/contract tests only —
-    // same style and same confidence level as the other httpmock tests in
-    // this file (method + path against a local mock server, NOT a real
-    // backend). They confirm which URL each branch calls; they say nothing
-    // about org enforcement, because a mock server has no `organizations`/
-    // `orgusers` tables to enforce membership against. That is exactly what
-    // the two `#[ignore]`d tests further below exist to check, against a
-    // real deployment — do not mistake the routing tests below for coverage
-    // of the security property.
-    //
-    // NOTE: none of the tests in this section (routing or `#[ignore]`d) were
-    // compiled in this session — disk on the dev box hit ~130MiB free mid-task
-    // (see task-69-report.md), below the point it is safe to run `cargo
-    // check`/`cargo test` again. Written to match the existing httpmock
-    // patterns in this file (`test_verify_otp_success` /
-    // `test_verify_otp_legacy_success` above) as closely as possible to
-    // minimize the chance of a syntax/API mistake, but that is a source-level
-    // argument, not a build result — treat as unverified until `cargo test`
-    // is actually run.
+    // The `#[tokio::test]`s below are routing/contract tests only: method,
+    // path and exact body against a local mock server, NOT a real backend.
+    // They prove which URL each branch calls, that the org-scoped body is
+    // exactly `{email, otp, app_uuid, org_uuid}` (httpmock `json_body` is a
+    // strict match, so a reintroduced `app_id`/`app_name`/`org_name` fails
+    // it), and that a malformed org never reaches the network. They say
+    // nothing about server-side org enforcement — a mock has no `orgusers`
+    // table. The two `#[ignore]`d tests further below exist for that.
 
     #[tokio::test]
     async fn test_verify_otp_with_org_none_delegates_to_v1_route() {
@@ -2569,23 +2845,116 @@ mod tests {
         assert_eq!(pair.token, "v1_access_or_signup_jwt");
     }
 
+    const ORG_A: &str = "0190a5c2-0000-7000-8000-00000000000a";
+
     #[tokio::test]
-    async fn test_verify_otp_with_org_some_hits_org_enforcing_route() {
+    async fn test_verify_otp_with_org_some_hits_v1_with_exact_org_body() {
         let server = MockServer::start();
-        server.mock(|when, then| {
-            when.method(POST).path("/api/app/auth/otp/verify");
+        let app_uuid = Uuid::from_u128(0xA11);
+        let v1 = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/v1/auth/otp/verify")
+                // Strict match: any extra key (`app_id`, `app_name`,
+                // `org_name`) makes this mock miss.
+                .json_body(json!({
+                    "email": "u@e.com",
+                    "otp": "123456",
+                    "app_uuid": app_uuid,
+                    "org_uuid": ORG_A,
+                }));
             then.status(200).json_body(json!({
                 "token": "org_scoped_access_jwt",
                 "refresh_token": "refresh_jwt",
-                "user_uuid": "00000000-0000-0000-0000-000000000002"
+                "user_uuid": "00000000-0000-0000-0000-000000000002",
+                "org_access": {
+                    "role": "member",
+                    "permissions": ["humchat:files:download", "humchat:files:view_inline"]
+                }
             }));
+        });
+        let legacy = server.mock(|when, then| {
+            when.method(POST).path("/api/app/auth/otp/verify");
+            then.status(200)
+                .json_body(json!({ "token": "wrong_route" }));
         });
         let client = make_client(&server);
         let pair = client
-            .verify_otp_with_org("u@e.com", "123456", uuid::Uuid::nil(), Some("org-uuid-a"))
+            .verify_otp_with_org("u@e.com", "123456", app_uuid, Some(ORG_A))
             .await
             .unwrap();
+        v1.assert_hits(1);
+        legacy.assert_hits(0);
         assert_eq!(pair.token, "org_scoped_access_jwt");
+        let access = pair.org_access.expect("inline org_access");
+        assert_eq!(access.role.as_deref(), Some("member"));
+        assert_eq!(
+            access.permissions,
+            vec!["humchat:files:download", "humchat:files:view_inline"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_verify_otp_with_org_trims_surrounding_whitespace() {
+        let server = MockServer::start();
+        let v1 = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/v1/auth/otp/verify")
+                .json_body_partial(format!(r#"{{"org_uuid":"{ORG_A}"}}"#));
+            then.status(200).json_body(json!({ "token": "t" }));
+        });
+        let client = make_client(&server);
+        let padded = format!("  {ORG_A}\n");
+        client
+            .verify_otp_with_org("u@e.com", "123456", Uuid::nil(), Some(&padded))
+            .await
+            .unwrap();
+        v1.assert_hits(1);
+    }
+
+    /// The security property on the client side: a caller that names an org
+    /// must never be downgraded to an unscoped verify, where the server picks
+    /// the org. A malformed org is refused before any request is sent, so it
+    /// also cannot spend one of the account's OTP attempts.
+    #[tokio::test]
+    async fn test_verify_otp_with_org_malformed_org_fails_closed_without_request() {
+        let server = MockServer::start();
+        let any_post = server.mock(|when, then| {
+            when.method(POST);
+            then.status(200)
+                .json_body(json!({ "token": "must_not_be_issued" }));
+        });
+        let client = make_client(&server);
+        for bad in ["org-uuid-a", "not a uuid", "0190a5c2-0000-7000-8000"] {
+            let result = client
+                .verify_otp_with_org("u@e.com", "123456", Uuid::nil(), Some(bad))
+                .await;
+            match result {
+                Err(Error::Unexpected { status: 400, body }) => {
+                    assert!(body.contains("org_uuid"), "{body}")
+                }
+                other => panic!("{bad:?} must fail closed, got {other:?}"),
+            }
+        }
+        any_post.assert_hits(0);
+    }
+
+    #[tokio::test]
+    async fn test_verify_otp_with_org_none_sends_no_org_uuid() {
+        let server = MockServer::start();
+        let app_uuid = Uuid::from_u128(0xA11);
+        let v1 = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/v1/auth/otp/verify")
+                .json_body(json!({ "email": "u@e.com", "otp": "123456", "app_uuid": app_uuid }));
+            then.status(200).json_body(json!({ "token": "t" }));
+        });
+        let client = make_client(&server);
+        let pair = client
+            .verify_otp_with_org("u@e.com", "123456", app_uuid, None)
+            .await
+            .unwrap();
+        v1.assert_hits(1);
+        assert!(pair.org_access.is_none());
     }
 
     #[tokio::test]
@@ -2625,7 +2994,7 @@ mod tests {
     // the response this same change would produce for either direction —
     // that would prove only "the code does what it does", not that the
     // real backend's `orgusers` membership check
-    // (`buttrbase-backend-rust` `src/routes/app_auth.rs::resolve_otp_user`)
+    // (`buttrbase-backend-rust` `src/routes/auth_core.rs::verify_otp`)
     // actually refuses a real cross-org identity. A mock that asserts your
     // own implementation back at you is worse than no test.
     //
@@ -3206,11 +3575,85 @@ mod tests {
         mock.assert();
     }
 
+    const REVOKE_ORG: &str = "0190a5c2-0000-7000-8000-0000000000aa";
+    const REVOKE_USER: &str = "0190a5c2-0000-7000-8000-0000000000bb";
+
+    fn bulk_user_revoke_path() -> String {
+        format!("/api/admin/orgs/{REVOKE_ORG}/users/{REVOKE_USER}/sessions/revoke-all")
+    }
+
     #[tokio::test]
-    async fn test_revoke_user_sessions_is_n_times_jti() {
-        // No bulk per-user route exists — helper must hit revoke once per JTI.
+    async fn test_revoke_user_sessions_uses_bulk_route_then_uncovered_jtis() {
+        // The bulk route ends the registered sessions; only the supplied JTI
+        // it did not report (a token minted before session recording) goes
+        // through the per-JTI route.
         let server = MockServer::start();
-        let mock = server.mock(|when, then| {
+        let bulk = server.mock(|when, then| {
+            when.method(POST)
+                .path(bulk_user_revoke_path())
+                .header("authorization", "Bearer admin-tok");
+            then.status(200).json_body(json!({
+                "data": { "revoked": 2, "sessions": ["jti-a", "jti-reg"], "kept": null }
+            }));
+        });
+        let per_jti_b = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/admin/sessions/revoke")
+                .json_body_partial(r#"{"jti":"jti-b"}"#);
+            then.status(201)
+                .json_body(json!({ "data": { "jti": "jti-b" } }));
+        });
+        let per_jti_any = server.mock(|when, then| {
+            when.method(POST).path("/api/admin/sessions/revoke");
+            then.status(201).json_body(json!({ "data": {} }));
+        });
+        let client = make_client(&server);
+        let (ok, err) = client
+            .revoke_user_sessions(
+                "admin-tok",
+                REVOKE_ORG,
+                REVOKE_USER,
+                &["jti-a".into(), " jti-b ".into(), "".into()],
+                ButtrBaseClient::DEFAULT_JTI_REVOKE_TTL_SECS,
+            )
+            .await
+            .unwrap();
+        bulk.assert_hits(1);
+        per_jti_b.assert_hits(1);
+        // `jti-a` was already covered by the bulk call — no second revoke.
+        per_jti_any.assert_hits(0);
+        assert_eq!((ok, err), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn test_revoke_user_sessions_bulk_runs_even_without_jtis() {
+        let server = MockServer::start();
+        let bulk = server.mock(|when, then| {
+            when.method(POST).path(bulk_user_revoke_path());
+            then.status(200).json_body(json!({
+                "data": { "revoked": 4, "sessions": ["a", "b", "c", "d"], "kept": null }
+            }));
+        });
+        let client = make_client(&server);
+        let (ok, err) = client
+            .revoke_user_sessions("admin-tok", REVOKE_ORG, REVOKE_USER, &[], 3600)
+            .await
+            .unwrap();
+        bulk.assert_hits(1);
+        assert_eq!((ok, err), (4, 0));
+    }
+
+    #[tokio::test]
+    async fn test_revoke_user_sessions_non_uuid_ids_keep_legacy_jti_loop() {
+        // Free-form ids cannot address the bulk route; behaviour is the
+        // original one-revoke-per-JTI loop.
+        let server = MockServer::start();
+        let bulk = server.mock(|when, then| {
+            when.method(POST).path_contains("/sessions/revoke-all");
+            then.status(200)
+                .json_body(json!({ "data": { "revoked": 99 } }));
+        });
+        let per_jti = server.mock(|when, then| {
             when.method(POST).path("/api/admin/sessions/revoke");
             then.status(201)
                 .json_body(json!({ "data": { "jti": "x" } }));
@@ -3226,9 +3669,64 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ok, 2);
-        assert_eq!(err, 0);
-        mock.assert_hits(2);
+        bulk.assert_hits(0);
+        per_jti.assert_hits(2);
+        assert_eq!((ok, err), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn test_revoke_user_sessions_bulk_failure_falls_back_to_every_jti() {
+        let server = MockServer::start();
+        let bulk = server.mock(|when, then| {
+            when.method(POST).path(bulk_user_revoke_path());
+            then.status(403).json_body(json!({ "error": "Forbidden" }));
+        });
+        let per_jti = server.mock(|when, then| {
+            when.method(POST).path("/api/admin/sessions/revoke");
+            then.status(201).json_body(json!({ "data": {} }));
+        });
+        let client = make_client(&server);
+        let (ok, err) = client
+            .revoke_user_sessions(
+                "admin-tok",
+                REVOKE_ORG,
+                REVOKE_USER,
+                &["jti-a".into(), "jti-b".into()],
+                3600,
+            )
+            .await
+            .unwrap();
+        bulk.assert_hits(1);
+        per_jti.assert_hits(2);
+        assert_eq!((ok, err), (2, 1), "bulk failure is counted, not hidden");
+    }
+
+    #[tokio::test]
+    async fn test_revoke_org_user_sessions_surfaces_errors() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path(bulk_user_revoke_path());
+            then.status(404)
+                .json_body(json!({ "error": "user not found" }));
+        });
+        let client = make_client(&server);
+        let err = client
+            .revoke_org_user_sessions(
+                "admin-tok",
+                Uuid::parse_str(REVOKE_ORG).unwrap(),
+                Uuid::parse_str(REVOKE_USER).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        match err {
+            Error::Api {
+                status, message, ..
+            } => {
+                assert_eq!(status, 404);
+                assert_eq!(message, "user not found");
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
     }
 
     // ── checkout_session ───────────────────────────────────────────────────

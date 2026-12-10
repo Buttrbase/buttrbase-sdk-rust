@@ -49,14 +49,17 @@ mod negotiator;
 pub use client::ButtrBaseClient;
 pub use error::Error;
 pub use models::{
-    AppRpConfig, ConnectHandshakePolicy, ConnectTargetResolution, ConnectedMemberVerification,
-    Environment, ExternalChatPolicy, FinanceStepUpBegin, FinanceStepUpChallenge,
-    FinanceStepUpComplete, FinanceStepUpResult, InviteOrgConnectionRequest, MonitorPrivacyCeiling,
-    OrgConnectPolicy, OrgConnection, OrgConnectionList, OrgConnectionListItem, OrgConnectionStatus,
-    PasskeyAuthChallenge, PasskeyAuthComplete, PasskeyAuthResult, PasskeyListItem,
-    PasskeyRegistrationChallenge, PasskeyRegistrationComplete, PasskeyRegistrationResult,
-    PasskeySignupChallengeResponse, UpdateAppRpConfig, UpdateAppRpConfigRequest,
-    UpdateOrgConnectPolicyRequest,
+    AppRpConfig, AuthSession, ConnectHandshakePolicy, ConnectTargetResolution,
+    ConnectedMemberVerification, CreateOrgRoleRequest, Environment, ExternalChatPolicy,
+    FinanceStepUpBegin, FinanceStepUpChallenge, FinanceStepUpComplete, FinanceStepUpResult,
+    InviteOrgConnectionRequest, LeaveOrgResult, MemberPermissionOverrides, MemberPermissions,
+    MonitorPrivacyCeiling, OrgAccess, OrgAccessSummary, OrgConnectPolicy, OrgConnection,
+    OrgConnectionList, OrgConnectionListItem, OrgConnectionStatus, OrgLookupEntry, OrgLookupResult,
+    OrgMember, OrgRole, PasskeyAuthChallenge, PasskeyAuthComplete, PasskeyAuthResult,
+    PasskeyListItem, PasskeyRegistrationChallenge, PasskeyRegistrationComplete,
+    PasskeyRegistrationResult, PasskeySignupChallengeResponse, SessionRevokeOutcome, TokenPair,
+    TransferOwnershipRequest, TransferOwnershipResult, UpdateAppRpConfig, UpdateAppRpConfigRequest,
+    UpdateOrgConnectPolicyRequest, UpdateOrgMemberRequest, UpdateOrgRoleRequest,
 };
 pub use verify::{
     assert_app_uuid, verify_pts_claim_isolation, AuthContext, ClaimPollBatchSoa, Claims,

@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased — Org administration parity
+
+- **`verify_otp_with_org`** now posts `{email, otp, app_uuid, org_uuid}` to
+  `/api/v1/auth/otp/verify`, which enforces org membership and resolves token
+  policy from the real app. The `app_id` sentinel and fabricated
+  `app_name`/`org_name` sent to `/api/app/auth/otp/verify` are gone. A
+  non-blank `org_uuid` that is not a UUID is now refused client-side
+  (`Error::Unexpected { status: 400 }`) without a request; it is never
+  downgraded to an unscoped verify. `None`/blank is unchanged.
+- **`TokenPair.org_access: Option<OrgAccessSummary>`** (additive,
+  `#[serde(default)]`): inline `{role, permissions}` when the verify route
+  returns it. A malformed value parses as `None` rather than failing sign-in.
+- **`revoke_user_sessions`** (same signature) now calls
+  `POST /api/admin/orgs/{org}/users/{user}/sessions/revoke-all` when both ids
+  are UUIDs, then revokes only the supplied JTIs that call did not report.
+  Non-UUID ids keep the old N × `revoke_jti` loop; a failed bulk call counts
+  as one error and falls back to every JTI.
+- New methods: `revoke_org_user_sessions`, `list_org_sessions`,
+  `revoke_org_sessions`, `list_org_members`, `update_org_member`,
+  `remove_org_member`, `transfer_ownership`, `leave_org`, `get_org_access`,
+  `lookup_organizations`, `list_org_roles`, `create_org_role`,
+  `update_org_role`, `delete_org_role`, `get_member_permissions`,
+  `put_member_permissions`.
+- New models: `AuthSession`, `SessionRevokeOutcome`, `OrgMember`,
+  `UpdateOrgMemberRequest`, `TransferOwnershipRequest`,
+  `TransferOwnershipResult`, `LeaveOrgResult`, `OrgAccess`,
+  `OrgAccessSummary`, `OrgLookupResult`, `OrgLookupEntry`, `OrgRole`,
+  `CreateOrgRoleRequest`, `UpdateOrgRoleRequest`,
+  `MemberPermissionOverrides`, `MemberPermissions`. `TokenPair` is now also
+  re-exported at the crate root.
+
 ## Unreleased — HumChat Connect bilateral org connections
 
 - Models: `OrgConnectionStatus`, `ConnectHandshakePolicy`, `MonitorPrivacyCeiling`, `ExternalChatPolicy`, `OrgConnection`, `OrgConnectionList`, `OrgConnectPolicy`, `InviteOrgConnectionRequest`, `UpdateOrgConnectPolicyRequest`, `ConnectedMemberVerification`, `ConnectTargetResolution`.

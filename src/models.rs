@@ -59,6 +59,45 @@ pub struct TokenPair {
     /// stays `None` there; endpoints that return it flat still populate it.
     #[serde(default)]
     pub user_uuid: Option<Uuid>,
+    /// The caller's role and effective permissions in the org the token was
+    /// minted for, when the verify route returns them inline
+    /// (`"org_access": { "role", "permissions" }`). Lets a client skip the
+    /// separate post-login [`get_org_access`] round trip.
+    ///
+    /// `None` when the backend does not send it (older deployments, no-org
+    /// sign-in). Treat it as a hint for the UI, not as authority: the server
+    /// re-checks permissions on every request.
+    ///
+    /// [`get_org_access`]: crate::ButtrBaseClient::get_org_access
+    #[serde(default, deserialize_with = "deserialize_lenient_org_access")]
+    pub org_access: Option<OrgAccessSummary>,
+}
+
+/// `org_access` is an additive hint. A value in an unexpected shape becomes
+/// `None` instead of failing the whole token pair, which would turn a
+/// successful sign-in into an error.
+fn deserialize_lenient_org_access<'de, D>(
+    deserializer: D,
+) -> Result<Option<OrgAccessSummary>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Inline org access returned alongside a token pair by OTP verify.
+///
+/// The compact form of [`OrgAccess`]: role and permissions only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgAccessSummary {
+    /// Org-scoped role (`owner`, `admin`, `member`, `viewer`, `guest`, or a
+    /// custom workspace role name).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Effective permission scopes, e.g. `humchat:files:download`.
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 /// Returned when sending/refreshing — always just the new access token.
@@ -303,6 +342,27 @@ pub(crate) struct ApiErrorDetail {
 #[derive(Deserialize)]
 pub(crate) struct DataWrapper<T> {
     pub data: T,
+}
+
+/// Accepts either `{ "data": T }` or a bare `T`.
+///
+/// Used for routes whose backend handler is not on `main` yet, so the SDK
+/// works whichever envelope the handler ships with. `Wrapped` is tried first:
+/// a `T` whose fields are all defaulted would otherwise accept `{"data": …}`
+/// as `Bare` and silently parse as empty.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Enveloped<T> {
+    Wrapped { data: T },
+    Bare(T),
+}
+
+impl<T> Enveloped<T> {
+    pub(crate) fn into_inner(self) -> T {
+        match self {
+            Self::Wrapped { data } | Self::Bare(data) => data,
+        }
+    }
 }
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
@@ -1527,6 +1587,241 @@ pub enum ConnectTargetResolution {
     GuestFallback,
 }
 
+// ── Org administration: sessions, members, access, roles ─────────────────────
+//
+// Wire shapes for the org admin surface:
+//   /api/admin/orgs/{org_uuid}/sessions[/revoke-all]
+//   /api/admin/orgs/{org_uuid}/users/{user_uuid}/sessions/revoke-all
+//   /api/v2/organizations/{org_uuid}/members[/{user_uuid}[/permissions]]
+//   /api/v2/organizations/{org_uuid}/{ownership,leave,roles[/{role_id}]}
+//   /api/organizations/{org_uuid}/access
+//   /api/auth/organizations/lookup
+
+/// One live sign-in session, as listed by
+/// `GET /api/admin/orgs/{org_uuid}/sessions`.
+///
+/// `session_id` is the session's `jti`, the handle a revoke takes. Nothing
+/// here can be used to forge a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSession {
+    pub session_id: String,
+    pub user_uuid: Uuid,
+    #[serde(default)]
+    pub org_uuid: Option<Uuid>,
+    #[serde(default)]
+    pub app_uuid: Option<Uuid>,
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    /// Sign-in method that minted the session (`otp`, `passkey`, …).
+    #[serde(default)]
+    pub method: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// True for the session the listing request itself was made with.
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// What a session revoke-all did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRevokeOutcome {
+    /// Number of sessions ended.
+    #[serde(default)]
+    pub revoked: usize,
+    /// Session ids (`jti`s) that were ended. A session the server could not
+    /// revoke is left out, so this can be compared against a listing.
+    #[serde(default)]
+    pub sessions: Vec<String>,
+    /// The caller's own session, when the server kept it alive.
+    #[serde(default)]
+    pub kept: Option<String>,
+}
+
+/// One row of the org roster (`GET /api/v2/organizations/{org_uuid}/members`).
+///
+/// Every field is defaulted: admin-only metadata (`last_login`,
+/// `deactivated_at`) is redacted for non-admin callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgMember {
+    #[serde(default)]
+    pub user_uuid: Option<Uuid>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub fullname: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Org-scoped role. `None` on legacy rows, which the server treats as
+    /// `member`.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// `"active"` or `"inactive"`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub deactivated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub created: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_login: Option<DateTime<Utc>>,
+}
+
+/// Body for `PATCH /api/v2/organizations/{org_uuid}/members/{user_uuid}`.
+///
+/// Fields left `None` are omitted from the body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOrgMemberRequest {
+    /// New org role: `member`, `admin`, `owner`, or a workspace role name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// `false` deactivates the member, `true` reactivates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
+/// Body for `POST /api/v2/organizations/{org_uuid}/ownership`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferOwnershipRequest {
+    /// Active member who becomes the owner. Must not be the caller.
+    pub new_owner_uuid: Uuid,
+    /// Role the caller drops to: `"admin"` or `"member"`. `None` lets the
+    /// server apply its default (`"admin"`).
+    #[serde(default)]
+    pub previous_owner_role: Option<String>,
+}
+
+/// Result of an ownership transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferOwnershipResult {
+    pub transferred: bool,
+    pub org_uuid: Uuid,
+    pub new_owner_uuid: Uuid,
+    #[serde(default)]
+    pub previous_owner_uuid: Option<Uuid>,
+    #[serde(default)]
+    pub previous_owner_role: Option<String>,
+}
+
+/// Result of `POST /api/v2/organizations/{org_uuid}/leave`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaveOrgResult {
+    pub left: bool,
+    pub org_uuid: Uuid,
+}
+
+/// Live, org-scoped authorization for the caller
+/// (`GET /api/organizations/{org_uuid}/access`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgAccess {
+    /// The caller: a person's `user_uuid`, or an app's service-principal uuid.
+    pub user_uuid: Uuid,
+    pub org_uuid: Uuid,
+    /// Org role. `None` for an app principal, which is not a member.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Effective permission scopes, sorted.
+    pub permissions: Vec<String>,
+    /// This caller's accepted invitations to the org.
+    #[serde(default)]
+    pub accepted_invitation_ids: Vec<i32>,
+    /// `"user"` or `"app"`.
+    #[serde(default)]
+    pub actor_type: Option<String>,
+    /// Credential display name. Apps only.
+    #[serde(default)]
+    pub app_name: Option<String>,
+}
+
+/// Organisations an email belongs to within one app
+/// (`POST /api/auth/organizations/lookup`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgLookupResult {
+    /// Org names, in the same order as `details`.
+    #[serde(default)]
+    pub list: Vec<String>,
+    #[serde(default)]
+    pub details: Vec<OrgLookupEntry>,
+}
+
+/// One organisation in an [`OrgLookupResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgLookupEntry {
+    pub org_uuid: Uuid,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Tenant-scoped workspace role (`/api/v2/organizations/{org_uuid}/roles`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgRole {
+    pub id: i32,
+    pub name: String,
+    /// Permission scopes the role grants, e.g. `humchat:files:download`.
+    #[serde(alias = "scopes")]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub product_id: Option<i32>,
+}
+
+/// Body for `POST /api/v2/organizations/{org_uuid}/roles`.
+///
+/// `name` must not be a built-in role (`owner`, `admin`, `manager`, `member`,
+/// `viewer`, `guest`). Permissions use `namespace:resource:action`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateOrgRoleRequest {
+    pub name: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Body for `PATCH /api/v2/organizations/{org_uuid}/roles/{role_id}`.
+///
+/// Fields left `None` are omitted from the body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateOrgRoleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Per-member permission overrides on top of the member's role. Body for
+/// `PUT /api/v2/organizations/{org_uuid}/members/{user_uuid}/permissions`.
+///
+/// `allow` adds scopes; `deny` removes them even when the base role or a
+/// wildcard grants them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberPermissionOverrides {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+/// A member's permission overrides, as returned by GET and PUT
+/// `/api/v2/organizations/{org_uuid}/members/{user_uuid}/permissions`.
+///
+/// `allow` and `deny` are required so a response in an unexpected shape is
+/// an error, not an empty override set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberPermissions {
+    #[serde(default)]
+    pub org_uuid: Option<Uuid>,
+    #[serde(default)]
+    pub user_uuid: Option<Uuid>,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
 // ── Backwards compatibility / Legacy structures ──────────────────────────────
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -2194,5 +2489,125 @@ mod connect_serde_tests {
         assert_eq!(json["configured"], false);
         assert!(json.get("updated_at").is_none());
         round_trip(&policy);
+    }
+
+    // ── TokenPair.org_access ───────────────────────────────────────────────
+
+    #[test]
+    fn token_pair_org_access_absent_or_null_is_none() {
+        let absent: TokenPair = serde_json::from_str(r#"{"token":"t"}"#).unwrap();
+        assert!(absent.org_access.is_none());
+        let null: TokenPair = serde_json::from_str(r#"{"token":"t","org_access":null}"#).unwrap();
+        assert!(null.org_access.is_none());
+    }
+
+    #[test]
+    fn token_pair_org_access_parses_role_and_permissions() {
+        let pair: TokenPair = serde_json::from_str(
+            r#"{"token":"t","org_access":{"role":"admin","permissions":["humchat:*"]}}"#,
+        )
+        .unwrap();
+        let access = pair.org_access.unwrap();
+        assert_eq!(access.role.as_deref(), Some("admin"));
+        assert_eq!(access.permissions, vec!["humchat:*"]);
+    }
+
+    /// An additive hint must never turn a successful sign-in into an error.
+    #[test]
+    fn token_pair_malformed_org_access_does_not_fail_sign_in() {
+        for raw in [
+            r#"{"token":"t","org_access":"admin"}"#,
+            r#"{"token":"t","org_access":{"permissions":"humchat:*"}}"#,
+            r#"{"token":"t","org_access":[1,2]}"#,
+        ] {
+            let pair: TokenPair = serde_json::from_str(raw).unwrap();
+            assert_eq!(pair.token, "t");
+            assert!(pair.org_access.is_none(), "{raw}");
+        }
+    }
+
+    // ── Enveloped ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn enveloped_accepts_wrapped_and_bare() {
+        let wrapped: Enveloped<LeaveOrgResult> = serde_json::from_str(
+            r#"{"data":{"left":true,"org_uuid":"00000000-0000-0000-0000-000000000001"}}"#,
+        )
+        .unwrap();
+        let bare: Enveloped<LeaveOrgResult> = serde_json::from_str(
+            r#"{"left":true,"org_uuid":"00000000-0000-0000-0000-000000000001"}"#,
+        )
+        .unwrap();
+        assert_eq!(wrapped.into_inner(), bare.into_inner());
+    }
+
+    /// `OrgLookupResult` is all-default, so it would accept `{"data": …}` as a
+    /// bare value and come back empty if `Bare` were tried first.
+    #[test]
+    fn enveloped_prefers_wrapped_for_all_default_payloads() {
+        let wrapped: Enveloped<OrgLookupResult> =
+            serde_json::from_str(r#"{"data":{"list":["Acme"],"details":[]}}"#).unwrap();
+        assert_eq!(wrapped.into_inner().list, vec!["Acme"]);
+    }
+
+    // ── Org administration request bodies ──────────────────────────────────
+
+    #[test]
+    fn update_org_member_request_omits_unset_fields() {
+        let only_role = UpdateOrgMemberRequest {
+            role: Some("admin".into()),
+            active: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&only_role).unwrap(),
+            serde_json::json!({ "role": "admin" })
+        );
+        let only_active = UpdateOrgMemberRequest {
+            role: None,
+            active: Some(false),
+        };
+        assert_eq!(
+            serde_json::to_value(&only_active).unwrap(),
+            serde_json::json!({ "active": false })
+        );
+    }
+
+    #[test]
+    fn transfer_ownership_request_sends_both_fields() {
+        let new_owner = Uuid::from_u128(7);
+        let default_role = TransferOwnershipRequest {
+            new_owner_uuid: new_owner,
+            previous_owner_role: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&default_role).unwrap(),
+            serde_json::json!({ "new_owner_uuid": new_owner, "previous_owner_role": null })
+        );
+        let as_member = TransferOwnershipRequest {
+            new_owner_uuid: new_owner,
+            previous_owner_role: Some("member".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&as_member).unwrap()["previous_owner_role"],
+            "member"
+        );
+    }
+
+    #[test]
+    fn org_role_accepts_scopes_spelling() {
+        let role: OrgRole = serde_json::from_str(
+            r#"{"id":3,"name":"agent","scopes":["humchat:files:view_inline"]}"#,
+        )
+        .unwrap();
+        assert_eq!(role.permissions, vec!["humchat:files:view_inline"]);
+    }
+
+    #[test]
+    fn member_permissions_require_allow_and_deny() {
+        // A response in an unexpected shape is an error, not "no overrides".
+        assert!(serde_json::from_str::<MemberPermissions>(r#"{"overrides":{}}"#).is_err());
+        let ok: MemberPermissions =
+            serde_json::from_str(r#"{"allow":[],"deny":["humchat:files:download"]}"#).unwrap();
+        assert_eq!(ok.deny, vec!["humchat:files:download"]);
     }
 }
