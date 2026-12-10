@@ -3010,6 +3010,13 @@ mod tests {
     // - A real user account with a real `orgusers` row in ORG A and
     //   deliberately NO `orgusers` row in ORG B:
     //   `BUTTRBASE_TEST_USER_EMAIL`.
+    // - Run the same-org test a second time for a member whose ORG A
+    //   `orgusers` row sits on a `users` row with NO `user_applications` row
+    //   for the app (what `create_org` and the seed handler produce at
+    //   backend `aeb6a06`). `/api/auth/organizations/lookup` lists ORG A for
+    //   that person, but `auth_core::verify_otp` only considers app-linked
+    //   rows (`find_account_users_for_app`), so at `aeb6a06` it answers 404.
+    //   The same-org test must pass for this member before HumChat ships.
     //
     // ## Getting a real OTP into each test
     // OTPs are single-use (cleared on the first successful verify) and
